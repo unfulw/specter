@@ -118,13 +118,16 @@ under in `configs/particle.toml`.
 | `.crowd(min_distance=)` | `crowd_min_distance` | `[advanced]` |
 | `.solvate(model=, thickness=)` | `ice_model`, `ice_thickness` | `[advanced]`, `[specimen]` |
 | `Poses.random(n, shift=)` | `n_particles`, `shift` | `[sampling]` |
+| `Poses.resample(read_orientations(path), n, shift=)` | `orientation_distribution_path` | `[sampling]` |
 | `.scatter(voltage=)` | `voltage` | `[microscope]` |
 | `.scatter(scattering_model=, alpha=)` | `scattering_model`, `alpha` | `[models]`, `[microscope]` |
 | `.scatter(oversample=, pad_fft=)` | `oversample`, `pad_fft` | `[advanced]` |
 | `CTF.sample(n, defocus=, cs=)` | `defocus`, `cs` | `[sampling]`, `[microscope]` |
 | `CTF.sample(..., astigmatism=, astigmatism_angle=)` | `astigmatism`, `astigmatism_angle` | `[advanced]` |
-| `CTF.sample(..., phase_shift=)` | `phaseshift` (radians, not degrees) | `[advanced]` |
+| `CTF.sample(..., phase_shift_rad=)` | `phase_shift_rad` (radians, as CryoSPARC) | `[advanced]` |
 | `.apply_ctf(bfactor=, convergence_angle=)` | `bfactor`, `convergence_angle` | `[advanced]` |
+| `.apply_ctf(phase_plate=, phase_plate_cuton=)` | `phase_plate`, `phase_plate_cuton` | `[phase_plate]` |
+| `.apply_ctf(backend=, lpp_params=)` | `aberration_backend`, `lpp_*` | `[phase_plate]` |
 | `.intensity(cc=, energy_spread=)` | `cc`, `energy_spread` | `[advanced]` |
 | `Exposure(dose=, n_frames=)` | `dose`, `n_frames` | `[microscope]`, `[advanced]` |
 | `.detect(detector=, noise=)` | `detector_model`, `noise_model` | `[models]` |
@@ -148,7 +151,6 @@ the two disagree:
 | Amplitude contrast | `alpha = 0.1` | `alpha = 0.0` |
 | Spherical aberration | `cs = 2.0` mm | `cs = 2.7` mm |
 | FFT padding | `pad_fft = true` | `pad_fft = None`: off for a particle box |
-| Ewald sphere sign | `ews_curvature_sign = "positive"` | `"negative"` |
 | Frames | `n_frames` = the dose in e⁻/Å², rounded down | None |
 | Output | Normalized, contrast inverted | Raw counts |
 
@@ -224,6 +226,7 @@ an output folder:
 | `specter simulate tiltseries` | A tilt series of a specimen volume | [Generate a tilt series](../user-guide/tilt-series.md) |
 | `specter build tomogram` | A cryo-ET specimen volume with membranes, filaments, packed proteins, beads and carbon | [Build a tomogram specimen](../user-guide/build-tomogram.md) |
 | `specter build ice` | A replacement ice library at a pixel size the bundled one does not cover | [Using the ice cache](../user-guide/ice-cache.md) |
+| `specter build potential` | The potential map of one atomic model, as `.mrc` | [Render a potential map](../user-guide/potential-map.md) |
 | `specter reconstruct particle` | A gold-standard reconstruction from real images; also `specter ghostbuster particle` | [Reconstruct a volume](../user-guide/reconstruction.md) |
 | `specter match particles` | A config whose simulations match a real particle set | [Match an experimental dataset](../user-guide/dataset-twin.md) |
 | `specter convert cs2star` | A CryoSPARC `.cs` file as a RELION `.star` file | [specter convert](../api/cli/convert.md) |

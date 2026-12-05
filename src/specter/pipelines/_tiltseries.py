@@ -10,9 +10,11 @@ writes a `.mrc` volume this pipeline then loads directly.
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import os
 import time
+from pathlib import Path
 
 import torch
 
@@ -22,16 +24,17 @@ from specter.config import (
     TomogramConfig,
     validate_config,
 )
-from specter.imaging import CTF, Exposure, Poses, Sample
+from specter.config import parse_scalar_or_range
+from specter.ice import resolve_icemaker
+from specter.imaging import CTF, Exposure, Poses, RigidBodies, Sample, TiltSeries
 from specter.imaging._stages import SEED_STAGE_SPECIMEN, read_dose_weights
 from specter.random_seed import derive_seed
-from specter.io import create_micrograph_starfile
-from specter.specimen import load_specimen_volume
+from specter.io import create_micrograph_starfile, write_mrc
+from specter.specimen import load_specimen_volume, volume_field_of_view
 
 from specter.devices import parse_device, resolve_available_device
 from specter.settings import (
-    Camera,
-    Envelopes,
+    Deformation,
     Ice,
     Propagation,
     TiltGeometry,
@@ -39,6 +42,8 @@ from specter.settings import (
 )
 from specter.progress import console, section, track
 from ._common import (
+    _Microscope,
+    _absorption_alpha,
     _mm_to_angstrom,
     _normalize_images,
     _print_total_time,
@@ -90,6 +95,31 @@ def run_tilt_series(
         reuse one tracked tomogram build across several tiltseries runs in
         a different project).
     """
+    # Checked before a chained tomogram build, which can take many minutes,
+    # rather than after it; none of it reads the volume.
+    validate_config(config)
+    deformation = bundle_from_config(
+        Deformation,
+        config,
+        prefix="deformation_",
+        hole_offset=parse_scalar_or_range(config.deformation_hole_offset),
+    )
+    if config.deformation_picks_dir is not None and deformation.model is None:
+        raise ValueError(
+            "deformation_picks_dir is set but deformation_model is 'none': "
+            "there is no bend to move the picks by"
+        )
+    if config.deformation_labels is not None:
+        if deformation.model is None:
+            raise ValueError(
+                "deformation_labels is set but deformation_model is 'none': "
+                "there is no bend to move the labelled objects by"
+            )
+        if not os.path.isfile(config.deformation_labels):
+            raise FileNotFoundError(
+                f"deformation_labels={config.deformation_labels!r} does not exist"
+            )
+
     if tomogram_config is not None:
         if config.volume_path:
             raise ValueError(
@@ -119,10 +149,8 @@ def run_tilt_series(
         # can't be known ahead of time by tomogram_output_path below, which
         # runs *after* run_build_tomogram returns using this same config
         # object. Reserve one now so both agree on the same path without
-        # either function handing anything back to the other -- the same
-        # can't-coordinate-after-the-fact problem multi-GPU DDP has (see
-        # _tracked_output_dir), just between two pipeline calls instead of
-        # two processes.
+        # either function handing anything back to the other (see
+        # _tracked_output_dir's is_main).
         if (
             tomogram_config.project is not None or tomogram_config.job_id is not None
         ) and tomogram_config.job_id is None:
@@ -143,6 +171,16 @@ def run_tilt_series(
                 tomogram_config, seed=derive_seed(seed, SEED_STAGE_SPECIMEN)
             )
 
+        # The series knows which axis it tilts about; a tomogram widened for
+        # a tilt range is widened for this one.
+        if (
+            tomogram_config.max_tilt_angle is not None
+            and tomogram_config.tilt_axis != config.tilt_axis
+        ):
+            tomogram_config = dataclasses.replace(
+                tomogram_config, tilt_axis=config.tilt_axis
+            )
+
         section("Building specimen volume (tomogram_config)")
         run_build_tomogram(tomogram_config)
         config = dataclasses.replace(
@@ -156,8 +194,6 @@ def run_tilt_series(
             "build tomogram`, or pass tomogram_config to build one as "
             "part of this call."
         )
-
-    validate_config(config)
 
     specter.set_verbosity(logging.INFO)
     devices = parse_device(resolve_available_device(config.device))
@@ -181,11 +217,19 @@ def run_tilt_series(
     # --- Preparing the series ---
     section("Preparing the tilt series")
     dx = config.voxel_size
-    micrograph_size = (
-        config.micrograph_size
-        if config.micrograph_size is not None
-        else int(volume.shape[-1])
-    )
+    # A tomogram built with max_tilt_angle is wider than what it is meant
+    # to be imaged at, and says so in its header.
+    field_of_view = volume_field_of_view(config.volume_path)
+    if config.micrograph_size is not None:
+        micrograph_size = config.micrograph_size
+    elif field_of_view is not None:
+        micrograph_size = field_of_view[-1]
+        console.print(
+            f"  Image size: {micrograph_size} px, the field of view the "
+            "volume was built around"
+        )
+    else:
+        micrograph_size = int(volume.shape[-1])
     angles = torch.linspace(
         config.min_tilt_angle, config.max_tilt_angle, config.n_tilts
     )
@@ -197,105 +241,109 @@ def run_tilt_series(
     cs_angstrom = _mm_to_angstrom(config.cs)
     # The mean-free-path model replaces the amplitude-contrast ratio as the
     # source of the imaginary potential; keeping both would absorb twice.
-    alpha = 0.0 if config.absorption_model == "inelastic_mfp" else config.alpha
+    alpha = _absorption_alpha(config, config.alpha)
 
     ctf_params = {
         "cs": torch.tensor([cs_angstrom]),
         "dfu": torch.tensor([config.defocus]),
     }
+    if config.phase_shift_rad:
+        ctf_params["phaseshift"] = torch.tensor([config.phase_shift_rad])
 
     ice = bundle_from_config(
         Ice, config, prefix="ice_", parameterization=config.bulk_scattering_factors
     )
-    # Envelopes.cc is in Angstrom and the config's in mm; cc is read from the config.
-    envelopes = bundle_from_config(Envelopes, config, cc=None)
-    damage_on_lens = (
-        envelopes.dose_envelope
-        and envelopes.dose_envelope_target == "transfer_function"
+    # The ice library on the compute device, as the micrograph pipeline
+    # builds it: with the volume on the host, `blend_ice_into_volume` then
+    # tiles, splats, convolves and blends the ice on the device a z-slab at
+    # a time. Resolved on the host it ran all of that on the CPU over the
+    # whole canvas: 521 of the 784 s of a 61-tilt series at 5 A (300 x 1200 x
+    # 1200), at 84 GiB of host memory.
+    icemaker = resolve_icemaker(
+        ice.model,
+        dx,
+        nxy=(int(volume.shape[-2]), int(volume.shape[-1])),
+        nz=int(volume.shape[-3]),
+        ice_cache_dir=ice.cache_dir,
+        parameterization=ice.parameterization,
     )
-    camera = bundle_from_config(Camera, config)
-    weights, weights_max_frequency = read_dose_weights(camera)
+    if icemaker is not None and torch.device(device_target).type != "cpu":
+        icemaker = icemaker.to(device_target)
+    microscope = _Microscope.from_config(config)
+    weights, weights_max_frequency = read_dose_weights(microscope.camera)
     exposure = Exposure.tilt_series(
         config.dose_per_tilt,
         config.n_tilts,
-        n_frames=camera.n_frames,
+        n_frames=microscope.camera.n_frames,
         weights=weights,
         weights_max_frequency=weights_max_frequency,
     )
     tilt = bundle_from_config(TiltGeometry, config)
+    rigid_bodies = None
+    if deformation.model is not None:
+        rigid_bodies = _load_rigid_bodies(config, tuple(volume.shape[-3:]))
     series = Sample.from_volume(volume, dx).tilt_series(
         Poses.tilt_series(angles, axis=tilt.tilt_axis),
         exposure,
         voltage=config.voltage,
         micrograph_size=micrograph_size,
         ice=ice,
-        damaged=envelopes.dose_envelope and not damage_on_lens,
+        icemaker=icemaker,
+        damaged=microscope.damages_specimen,
         tilt=tilt,
+        deformation=deformation,
+        rigid_bodies=rigid_bodies,
+        interpolation=config.interpolation,
         seed=run_seed,
         objective_aperture=config.objective_aperture,
         propagation=bundle_from_config(Propagation, config, alpha=alpha),
     )
     ctf = CTF(ctf_params)
 
-    # --- Generating ---
-    section(f"Generating tilt series on {device_target}")
-    images_list: list[torch.Tensor] = []
-    exitwaves_list: list[torch.Tensor] = []
-    with torch.no_grad():
-        for i in track(range(config.n_tilts), description="Generating tilt series"):
-            one = slice(i, i + 1)
-            waves = series.scatter(i, device=device_target)
-            if config.save_exitwaves:
-                exitwaves_list.append(waves.pixels().cpu())
-            image = (
-                waves.apply_ctf(
+    with _tracked_output_dir(config, "tiltseries") as output_dir:
+        # --- Generating ---
+        section(f"Generating tilt series on {device_target}")
+        images_list: list[torch.Tensor] = []
+        exitwaves_list: list[torch.Tensor] = []
+        with torch.no_grad():
+            for i in track(range(config.n_tilts), description="Generating tilt series"):
+                one = slice(i, i + 1)
+                waves = series.scatter(i, device=device_target)
+                if config.save_exitwaves:
+                    exitwaves_list.append(waves.pixels().cpu())
+                image = microscope.image(
+                    waves,
                     ctf,
-                    bfactor=config.bfactor,
-                    convergence_angle=envelopes.convergence_angle,
-                    dose_envelope=exposure[one] if damage_on_lens else None,
-                )
-                .intensity(
-                    cc=config.cc or None,
-                    energy_spread=envelopes.energy_spread,
-                    deltaV_V=envelopes.deltaV_V,
-                    deltaI_I=envelopes.deltaI_I,
-                    temporal_coherence=envelopes.temporal_coherence,
-                )
-                .detect(
                     exposure[one],
-                    detector=camera.detector_model,
-                    noise=camera.noise_model,
                     coincidence_radius=config.coincidence_radius,
-                    detector_pixel_size=camera.detector_pixel_size,
                     seed=run_seed,
                 )
-            )
-            images_list.append(image.array.cpu())
-    images = torch.cat(images_list)  # (n_tilts, H, W)
-    exitwaves = torch.cat(exitwaves_list) if config.save_exitwaves else None
+                images_list.append(image.array.cpu())
+        images = torch.cat(images_list)  # (n_tilts, H, W)
+        exitwaves = torch.cat(exitwaves_list) if config.save_exitwaves else None
 
-    # --- Post-processing ---
-    if config.normalize_tilt_series:
-        section("Normalizing")
-        images = _normalize_images(images)
+        # --- Post-processing ---
+        if config.normalize_tilt_series:
+            section("Normalizing")
+            images = _normalize_images(images)
 
-    # --- Saving ---
-    section("Saving")
-    import mrcfile
+        # --- Saving ---
+        section("Saving")
 
-    with _tracked_output_dir(config, "tiltseries") as output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
         mrcs_path = os.path.join(output_dir, config.filename + ".mrcs")
-        with mrcfile.new(mrcs_path, overwrite=True) as mrc:
-            mrc.set_data(images.numpy().astype("float32"))
-            mrc.voxel_size = dx
+        write_mrc(mrcs_path, images, dx)
         console.print(f"  [green]✓[/green] {mrcs_path}")
 
         ctf_params_broadcast = {
             "cs": torch.full((config.n_tilts,), cs_angstrom),
             "dfu": torch.full((config.n_tilts,), config.defocus),
         }
+        if "phaseshift" in ctf_params:
+            ctf_params_broadcast["phaseshift"] = ctf_params["phaseshift"].expand(
+                config.n_tilts
+            )
         create_micrograph_starfile(
             n=config.n_tilts,
             voltage=config.voltage,
@@ -308,6 +356,16 @@ def run_tilt_series(
             coincidence_radius=config.coincidence_radius,
             tilt_angles=angles,
         )
+
+        if series.deflection is not None:
+            _save_deformation_truth(
+                series,
+                tuple(volume.shape[-3:]),
+                angles,
+                run_seed,
+                output_dir,
+                config,
+            )
 
         if exitwaves is not None:
             ew_prefix = "exitwave" if ice.model is not None else "clean_exitwave"
@@ -323,3 +381,147 @@ def run_tilt_series(
             )
 
     _print_total_time(t_start)
+
+
+def _load_rigid_bodies(
+    config: TiltSeriesConfig, shape: tuple[int, ...]
+) -> RigidBodies | None:
+    """
+    The specimen's rigid bodies: from ``deformation_labels``, or from the
+    ``_protein_labels.mrc`` `specter build tomogram` wrote beside the volume.
+    None when there is neither, and the whole specimen follows the film.
+    """
+    import mrcfile
+
+    path = config.deformation_labels
+    if path is None:
+        beside = os.path.splitext(config.volume_path)[0] + "_protein_labels.mrc"
+        if not os.path.isfile(beside):
+            console.print(
+                "  No label volume beside the specimen: every voxel follows "
+                "the bend, particles included (deformation_labels)"
+            )
+            return None
+        path = beside
+    with mrcfile.mmap(path, permissive=True) as mrc:
+        if mrc.data.shape != shape:
+            raise ValueError(
+                f"label volume {path!r} is {mrc.data.shape}, but the specimen "
+                f"volume is {shape}"
+            )
+        bodies = RigidBodies.from_labels(mrc.data, config.voxel_size)
+    console.print(f"  Rigid bodies: {len(bodies):,} labelled objects from {path}")
+    return bodies
+
+
+def _save_deformation_truth(
+    series: TiltSeries,
+    shape: tuple[int, ...],
+    angles: torch.Tensor,
+    seed: int,
+    output_dir: str,
+    config: TiltSeriesConfig,
+) -> None:
+    """
+    Write the bend each tilt imaged: the full deflection as an ``.mrc``, a
+    ``.json`` of how much of it each tilt saw, and, with
+    ``deformation_picks_dir``, the specimen's picks moved per tilt.
+
+    Positions are in Angstrom from voxel ``(nz // 2, ny // 2, nx // 2)`` of
+    the specimen volume, the rotation centre, whose z slice is the bend's
+    midplane; a pick file's corner-relative location ``i * voxel_size`` is
+    shifted by that voxel's.
+    """
+
+    nz, ny, nx = shape
+    dx = config.voxel_size
+    deflection = series.deflection
+    assert deflection is not None
+
+    y = (torch.arange(ny, dtype=torch.float64) - ny // 2) * dx
+    x = (torch.arange(nx, dtype=torch.float64) - nx // 2) * dx
+    gy, gx = torch.meshgrid(y, x, indexing="ij")
+    w = deflection(gx, gy)[0]
+    map_path = os.path.join(output_dir, config.filename + "_deflection.mrc")
+    write_mrc(map_path, w[None], dx, stack=True)
+    console.print(f"  [green]✓[/green] {map_path}")
+
+    d = series.deformation
+    record = {
+        "model": d.model,
+        "height": d.height,
+        "hole_radius": d.hole_radius if d.model == "dome" else None,
+        "hole_offset": list(d.hole_offset) if d.model == "dome" else None,
+        "correlation_length": (d.correlation_length if d.model == "random" else None),
+        "burst_dose": d.burst_dose,
+        "seed": seed,
+        "voxel_size": dx,
+        "origin_voxel_zyx": [nz // 2, ny // 2, nx // 2],
+        "half_depth": nz * dx / 2.0,
+        "rigid_bodies": 0 if series.rigid_bodies is None else len(series.rigid_bodies),
+        "deflection_map": os.path.basename(map_path),
+        "kinematics": (
+            "A specimen point (x, y, z), in Angstrom from origin_voxel_zyx with "
+            "z from the midplane, is imaged by tilt i at (x - f_i z' dw/dx, "
+            "y - f_i z' dw/dy, z + f_i w), w(x, y) the deflection map and z' = "
+            "z clamped to +-half_depth; its material is turned about x by "
+            "f_i dw/dy and about y by -f_i dw/dx. A point of a rigid body is "
+            "carried by that motion evaluated at the body's centre."
+        ),
+        "tilts": [
+            {
+                "index": i,
+                "angle": float(angles[i]),
+                "dose": float(series.pre_exposure[i]) + float(series.doses[i]) / 2,
+                "fraction": series.bend_fraction(i),
+            }
+            for i in range(len(series))
+        ],
+    }
+    json_path = os.path.join(output_dir, config.filename + "_deformation.json")
+    with open(json_path, "w") as f:
+        json.dump(record, f, indent=2)
+    console.print(f"  [green]✓[/green] {json_path}")
+
+    if config.deformation_picks_dir is None:
+        return
+    sources = sorted(Path(config.deformation_picks_dir).glob("*.ndjson"))
+    if not sources:
+        raise FileNotFoundError(
+            f"deformation_picks_dir={config.deformation_picks_dir!r} holds no "
+            ".ndjson pick files"
+        )
+    origin = torch.tensor([nx // 2, ny // 2, nz // 2], dtype=torch.float64) * dx
+    root = Path(output_dir) / (config.filename + "_picks")
+    for source in sources:
+        rows = [json.loads(line) for line in source.read_text().splitlines() if line]
+        for i in range(len(series)):
+            out = root / f"tilt_{i:03d}" / source.name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with open(out, "w") as f:
+                for row in rows:
+                    f.write(json.dumps(_deform_pick(series, row, i, origin)) + "\n")
+    console.print(
+        f"  [green]✓[/green] {root}/ ({len(sources)} pick files x {len(series)} tilts)"
+    )
+
+
+def _deform_pick(series: TiltSeries, row: dict, i: int, origin: torch.Tensor) -> dict:
+    """One copick row as tilt `i` imaged it."""
+
+    def point(p: dict) -> torch.Tensor:
+        return torch.tensor([p["x"], p["y"], p["z"]], dtype=torch.float64) - origin
+
+    def moved(p: torch.Tensor) -> dict:
+        x, y, z = (series.displaced(p, i) + origin).tolist()
+        return {"x": x, "y": y, "z": z}
+
+    row = dict(row)
+    at = point(row["location"])
+    row["location"] = moved(at)
+    if "path" in row:
+        row["path"] = [moved(point(p)) for p in row["path"]]
+    if "xyz_rotation_matrix" in row:
+        rotation = torch.tensor(row["xyz_rotation_matrix"], dtype=torch.float64)
+        row["xyz_rotation_matrix"] = (series.rotation(at, i) @ rotation).tolist()
+    return row

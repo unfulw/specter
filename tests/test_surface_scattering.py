@@ -16,6 +16,8 @@ import pytest
 import roma
 import torch
 
+from specter.rotations._exact import DEFAULT_EXACT_TOLERANCE
+
 from specter.ghostbuster import Reconstructor
 from specter.imaging import Poses, Specimen
 from specter.settings import Propagation
@@ -51,6 +53,12 @@ def _grid_poses() -> Poses:
     return Poses(quaternions, shifts.float(), torch.arange(len(turns)))
 
 
+#: The exact rotation runs its NUFFTs at a relative accuracy of
+#: `DEFAULT_EXACT_TOLERANCE` (1e-4), and the two paths agree to that: 1-2e-4
+#: on the grid poses below. A few times it bounds them.
+_EXACT_AGREEMENT = 5 * DEFAULT_EXACT_TOLERANCE
+
+
 def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a - b).abs().norm() / (b - b.mean()).abs().norm())
 
@@ -69,6 +77,9 @@ def _waves(volume: torch.Tensor, rotate_mode: str, **settings: object) -> torch.
 def test_surface_matches_rotate_then_sum_on_grid_poses(
     model: str, sign: str, pad_fft: bool
 ) -> None:
+    """Against the exact rotation, which keeps the same band: the Nyquist
+    sphere. Trilinear rotation keeps the cube's corners instead, which the
+    surface does not sample."""
     volume = _compact_object(25)
     settings = dict(
         scattering_model=model,
@@ -78,9 +89,9 @@ def test_surface_matches_rotate_then_sum_on_grid_poses(
         oversample=2,
     )
     surface = _waves(volume, "surface", **settings)
-    rotated = _waves(volume, "real", **settings)
+    rotated = _waves(volume, "exact", **settings)
     assert surface.shape == rotated.shape
-    assert _rel(surface, rotated) < 1e-4
+    assert _rel(surface, rotated) < _EXACT_AGREEMENT
 
 
 def test_surface_tells_the_ewald_signs_apart() -> None:
@@ -128,6 +139,50 @@ def test_surface_gradients_match_finite_differences() -> None:
         fd_t = (loss(volume, shifts + h * dt) - loss(volume, shifts - h * dt)) / (2 * h)
     assert float((volume.grad * dv).sum()) == pytest.approx(float(fd_v), rel=1e-3)
     assert float((shifts.grad * dt).sum()) == pytest.approx(float(fd_t), rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("model", "sign"),
+    [("rytov", "negative"), ("rytov", "positive"), ("projection", "negative")],
+)
+def test_surface_pose_gradient_matches_finite_differences(
+    model: str, sign: str
+) -> None:
+    """The pose gradient through the sample points: ``grad V^(R q) . dR q``."""
+    # Seeded: roma's sampler and the direction draw from the global stream,
+    # which a parallel run leaves in any state.
+    torch.manual_seed(0)
+    volume = _compact_object(13, torch.float64)
+    quaternions = roma.random_unitquat(3, dtype=torch.float64).requires_grad_()
+    shifts = torch.randn(3, 2, dtype=torch.float64)
+    weights = torch.linspace(0.5, 1.5, 3 * 13 * 13, dtype=torch.float64)
+
+    def loss(q: torch.Tensor) -> torch.Tensor:
+        wave = (
+            Specimen(volume, VOXEL)
+            .scatter(
+                Poses(q, shifts, torch.arange(3)),
+                voltage=300.0,
+                scattering_model=model,
+                ews_curvature_sign=sign,
+                rotate_mode="surface",
+                oversample=1,
+            )
+            .array
+        )
+        return (wave.abs() ** 2 * weights.reshape(wave.shape)).sum()
+
+    value = loss(quaternions)
+    value.backward()
+    assert quaternions.grad is not None
+    assert float(quaternions.grad.abs().max()) > 0
+    # As for the volume and shift gradients above, the NUFFT's eps (1e-6)
+    # bounds the agreement; a wrong sign or axis order is off by order one.
+    dq, h = torch.randn_like(quaternions), 1e-4
+    with torch.no_grad():
+        fd = (loss(quaternions + h * dq) - loss(quaternions - h * dq)) / (2 * h)
+        assert torch.equal(loss(quaternions), value.detach())  # value unchanged
+    assert float((quaternions.grad * dq).sum()) == pytest.approx(float(fd), rel=1e-3)
 
 
 def test_surface_refuses_models_it_cannot_express() -> None:
@@ -179,18 +234,17 @@ def _reconstructor(rotate_mode: str, **kwargs: object) -> Reconstructor:
 def test_reconstructor_forward_is_the_same_image_under_surface() -> None:
     idx = torch.tensor([0])
     surface = _reconstructor("surface").forward(idx)
-    rotated = _reconstructor("real").forward(idx)
-    assert _rel(surface, rotated) < 1e-4
+    rotated = _reconstructor("exact").forward(idx)
+    assert _rel(surface, rotated) < _EXACT_AGREEMENT
 
 
-def test_reconstructor_trains_under_surface_and_refuses_lr_r() -> None:
-    model = _reconstructor("surface", lr=0.1)
+def test_reconstructor_trains_under_surface_with_rotations_refined() -> None:
+    model = _reconstructor("surface", lr=0.1, lr_R=1e-3)
     images = model.forward(torch.tensor([0])).detach() * 1.1
-    before = model.V.detach().clone()
+    before = model.V.detach().clone(), model.rotations.detach().clone()
     fit_one_epoch(model, images, max_epochs=1)
-    assert not torch.equal(model.V.detach(), before)
-    with pytest.raises(ValueError, match="does not refine rotations"):
-        _reconstructor("surface", lr=0.1, lr_R=1e-3)
+    assert not torch.equal(model.V.detach(), before[0])
+    assert not torch.equal(model.rotations.detach(), before[1])
 
 
 def test_symmetrization_reuses_the_surface_plan() -> None:

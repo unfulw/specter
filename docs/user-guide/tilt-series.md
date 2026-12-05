@@ -61,6 +61,18 @@ tomogram`](#chaining-with-specter-build-tomogram) below.
   or `none`), `detector_model` (`none`, `perfect`, `k3_300kv`, `k3_200kv`,
   `k2_300kv`, `falcon4i_300kv`, `falcon4i_200kv`, `falcon3ec_300kv`).
 
+- **Specimen deformation**: `deformation_model` (`none` default, `dome`,
+  or `random`) bends the specimen as the beam exposes it, and
+  `deformation_height` (Å) sets the bend's scale: the dome's central
+  deflection, or the random deflection's RMS. `deformation_hole_radius` and
+  `deformation_hole_offset` place a dome's support hole relative to the
+  field of view, `deformation_correlation_length` sets a random
+  deflection's length scale, and `deformation_burst_dose` (e⁻/Å²) how fast
+  either develops. Objects labelled in the `_protein_labels.mrc` that
+  `specter build tomogram` writes beside the volume move as rigid bodies
+  instead of straining with the film; `deformation_labels` names another
+  label volume. See [Specimen deformation](../concepts/specimen-deformation.md).
+
 Everything else (envelopes, ice, output naming) lives under its own panel
 in the [command reference](../api/cli/simulate.md#specter-simulate-tiltseries).
 
@@ -88,9 +100,9 @@ in the [command reference](../api/cli/simulate.md#specter-simulate-tiltseries).
   specimen through every tilt. Multislice only. See
   [Scattering](../concepts/scattering/index.md#mean-free-path-absorption-support).
 - **Radiation damage on the specimen**: `dose_envelope_target = "specimen"`
-  damages the specimen's potential rather than the whole image, so the ice
-  keeps its structure. Each tilt is damaged by its own dose after the
-  pre-exposure of the tilts before it. The dry specimen is kept as its 3D
+  damages the specimen's contrast against its ice rather than the whole
+  image, so the ice keeps its structure. Each tilt is damaged by its own dose
+  after the pre-exposure of the tilts before it. That contrast is kept as its 3D
   spectrum, which costs four resident volumes instead of one and an inverse
   transform per tilt (0.03 s on a GPU at 200 × 576 × 576 voxels). See
   [Aberrations](../concepts/aberrations.md).
@@ -113,6 +125,12 @@ in the [command reference](../api/cli/simulate.md#specter-simulate-tiltseries).
   the slab at different depths. On by default. Turning it off saves 5-9%
   per tilt and darkens the edges of the high tilts: a uniform slab at 60°
   images 16% off flat there.
+- **`interpolation`**: how each tilt reads the volume between its voxels.
+  `"cubic"` (default) interpolates with a cubic B-spline, which keeps 0.90
+  of the power of exact sampling at a period of 2.5 voxels. `"linear"` is
+  trilinear interpolation, which keeps 0.52 there and takes about 0.6 of
+  the time per tilt. See
+  [Specimen deformation](../concepts/specimen-deformation.md#sampling-the-bent-specimen).
 - **`micrograph_size`**: output tilt-image size in pixels (square).
   Defaults to the specimen volume's own XY extent; set explicitly to crop
   or pad the field of view independent of the specimen box.
@@ -126,6 +144,16 @@ writes the complex exit wave as two separate `.mrcs` files:
 `{filename}_exitwave_magnitude.mrcs`/`{filename}_exitwave_phase.mrcs` (or
 `clean_exitwave_*` when `ice_model="none"`). `normalize_tilt_series`
 zero-means and unit-normalizes each tilt image independently before saving.
+
+A deformed series also writes its ground truth: `{filename}_deflection.mrc`
+(the full midplane deflection in Å on the volume's xy grid) and
+`{filename}_deformation.json` (the parameters, the seed, the origin voxel,
+the number of rigid bodies, and per tilt the fraction of the bend it
+imaged). With
+`deformation_picks_dir` naming a directory of copick `.ndjson` picks, such
+as `specter build tomogram`'s output directory, each pick file is written
+again per tilt under `{filename}_picks/tilt_NNN/`, positions displaced and
+orientations turned by the bend.
 
 The CLI collects exit waves only when `save_exitwaves=true` and does not
 retain the additional noiseless image stack. In the Python API the three
@@ -180,6 +208,12 @@ central 2000 Å at 20 Å. A tilted view spans more of the specimen's x extent
 than the volume holds; the volume is reflect-padded to cover it, so at
 ±60° the film's edge appears together with its mirror image.
 ///
+
+A tomogram built with `max_tilt_angle` holds that extent itself and is not
+reflect-padded; see
+[Building for a tilt series](build-tomogram.md#building-for-a-tilt-series).
+Without `--micrograph_size`, the series then images the field of view
+recorded in the volume's header rather than the whole volume.
 
 `--tomogram_config` and `--volume_path`/`config.volume_path` are mutually
 exclusive; passing both raises an error rather than silently picking one.
@@ -257,8 +291,10 @@ CLI calls. Build a `TiltSeriesConfig` directly in Python (or load one with
 For anything the config/CLI doesn't expose (quaternion-based tilt geometry,
 per-tilt CTF variation, etc.), use `Sample.tilt_series` and `TiltSeries`
 (`specter.imaging`) directly instead; `run_tilt_series` is a thin wrapper
-around them, and `demo-notebooks/create_tilt_series/` steps through the
-same calls.
+around them. [Tilt series](../walkthrough/tilt-series.md) steps through the
+same calls, and
+[A tilt series from the engines](../tutorials/tilt-series-engines.md) through
+the engines beneath them.
 
 ## See also
 
@@ -271,6 +307,8 @@ same calls.
   [Aberrations](../concepts/aberrations.md),
   [Detector](../concepts/detector.md): the physics behind each stage.
 - [Ice structure](../concepts/ice.md): the `ice_model` options.
+- [Specimen deformation](../concepts/specimen-deformation.md): the
+  `deformation_*` options.
 
 ## References
 

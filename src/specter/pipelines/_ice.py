@@ -8,7 +8,7 @@ multi-hour batch job needs on top of that loop:
 - **Sharding.** Configurations are fully independent, so several devices
   each take a slice of them (`config.device` as a GPU list or "auto").
   Whole configurations go to whole worker processes rather than any
-  finer-grained parallelism: one configuration is tens of minutes of work,
+  finer-grained parallelism: one configuration is minutes of work,
   which makes process-pool startup free in relative terms and buys real
   fault isolation (a GPU OOM on one device costs that shard, not the run)
   plus CUDA-context isolation per device.
@@ -75,6 +75,7 @@ def _build_shard(
             seed=seed,
             device=device,
             progressbars=not quiet,
+            anneal_steps=(config.anneal_hold_steps, config.anneal_cool_steps),
         )
         _report_config(metadata, device, time.time() - started)
         # Return the finished config's cached blocks to the driver before
@@ -86,7 +87,7 @@ def _build_shard(
         # card ran out of memory at config 17 requesting 4.91 GiB while
         # nominally holding 38 GiB, and the same config succeeded
         # immediately in a fresh process. Releasing between configs costs one
-        # cudaFree/cudaMalloc cycle against tens of minutes of compute.
+        # cudaFree/cudaMalloc cycle against minutes of compute.
         if torch.device(device).type == "cuda":
             torch.cuda.empty_cache()
 
@@ -101,17 +102,19 @@ def _report_config(metadata: dict, device: str, elapsed: float) -> None:
     - `sk_loss` is measured on the coordinates as stored, so its scale
       depends on the box size and the storage encoding as well as on
       convergence. At n=256, dx=1.0 the bundled `ice_data/ice_cache` spans
-      4e-4 to 0.02 under the current fixed-point encoding.
+      2e-4 to 0.016 under the current fixed-point encoding.
     - `E_per_atom` is not a distance from `mlbop_target` either: that
-      target is one weighted term in a combined loss, not a value the
-      optimisation is expected to reach. Bundled configs sit between
-      -0.19 and -0.27 eV/atom against a -0.413 target.
+      target is one weighted term in a combined loss, so the optimisation
+      lands near it rather than on it. Bundled configs sit between
+      -0.4148 and -0.4139 eV/atom against a -0.413 target.
 
     `stopped_early` is the one reliable signal here, and it answers a
     narrow question: whether the loss plateaued within the step budget or
     the budget ran out first.
     """
     steps = metadata["n_steps_actual"]
+    # The anneal runs before the L-BFGS steps; keep it out of s/step.
+    anneal_time = metadata["recipe"].get("anneal_wall_time", 0.0)
     budget = (
         f"plateaued after {steps}"
         if metadata["stopped_early"]
@@ -121,8 +124,9 @@ def _report_config(metadata: dict, device: str, elapsed: float) -> None:
         f"  {ice_config_filename(metadata['seed'])} on {device}: "
         f"S(k) loss {metadata['sk_loss']:.4g}, "
         f"E/atom {metadata['energy']['E_per_atom']:+.4f} eV, "
-        f"{budget} steps in {format_elapsed(elapsed)} "
-        f"({elapsed / max(steps, 1):.2f} s/step)"
+        f"{budget} steps in {format_elapsed(elapsed)}, "
+        f"{format_elapsed(anneal_time)} of it annealing "
+        f"({(elapsed - anneal_time) / max(steps, 1):.2f} s/step)"
     )
 
 
@@ -173,7 +177,8 @@ def _write_manifest(config: IceCacheConfig, path: str) -> list[dict]:
         from importlib.metadata import version
 
         specter_version = version("specter")
-    except Exception:
+    # The version is provenance only; an uninstalled checkout must not fail the write.
+    except Exception:  # noqa: BLE001
         specter_version = "unknown"
 
     with open(path, "w") as f:
@@ -198,8 +203,8 @@ def run_build_ice_cache(config: IceCacheConfig) -> None:
     at that directory to sample ice from this library instead of the
     bundled ``ice_data/ice_cache``.
 
-    This is expensive by construction -- on the order of tens of minutes
-    per configuration at the default ``n=256, dx=1.0`` -- since it runs the
+    This is expensive by construction -- about 2.5 minutes per
+    configuration on an L40 at the default ``n=256, dx=1.0`` -- since it runs the
     full ``GradientSKIcemaker`` optimisation that :class:`~specter.ice.IceBank`
     exists to amortize. Configurations already present are skipped unless
     ``config.overwrite`` is set, so an interrupted run resumes rather than
@@ -241,7 +246,7 @@ def run_build_ice_cache(config: IceCacheConfig) -> None:
     if pending:
         console.print(
             f"Generating {len(pending)} config(s) on {', '.join(devices)} -- "
-            "expect tens of minutes each at production scale."
+            "expect a few minutes each at production scale."
         )
         started = time.time()
         if len(devices) == 1 or len(pending) == 1:

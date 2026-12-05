@@ -5,6 +5,7 @@ translation, and the affine-matrix helpers they share.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal
 
 import torch
@@ -20,6 +21,7 @@ def affine_sampling_grid(
     ny: int,
     nx: int,
     align_corners: bool = False,
+    z_rows: slice | None = None,
 ) -> torch.Tensor:
     """
     Sampling grid for ``grid_sample``, equal to
@@ -34,6 +36,9 @@ def affine_sampling_grid(
         Output volume dimensions.
     align_corners : bool, optional
         As for ``affine_grid``. Default False.
+    z_rows : slice, optional
+        Only these output z rows; the grid is elementwise in z, so they are
+        the whole grid's rows bit for bit.
 
     Returns
     -------
@@ -63,9 +68,13 @@ def affine_sampling_grid(
     A = theta[:, :, :3]  # out = A @ (x, y, z) + b
     b = theta[:, :, 3]
     x, y, z = axis(nx), axis(ny), axis(nz)
+    if z_rows is not None:
+        # Elementwise in z, so a range of rows is the whole grid's rows to
+        # the last bit.
+        z = z[z_rows]
     gx = x.view(1, 1, 1, nx, 1) * A[:, :, 0].view(B, 1, 1, 1, 3)
     gy = y.view(1, 1, ny, 1, 1) * A[:, :, 1].view(B, 1, 1, 1, 3)
-    gz = z.view(1, nz, 1, 1, 1) * A[:, :, 2].view(B, 1, 1, 1, 3) + b.view(B, 1, 1, 1, 3)
+    gz = z.view(1, -1, 1, 1, 1) * A[:, :, 2].view(B, 1, 1, 1, 3) + b.view(B, 1, 1, 1, 3)
     return (gx + gy) + gz
 
 
@@ -126,6 +135,7 @@ def _relion_rotation_grid(
     nx: int,
     align_corners: bool,
     domain: Literal["real", "fourier"] = "real",
+    z_rows: slice | None = None,
 ) -> torch.Tensor:
     """
     Build a sampling grid for RELION-convention rotation about [nz//2, ny//2, nx//2].
@@ -141,6 +151,8 @@ def _relion_rotation_grid(
     domain : {"real", "fourier"}, optional
         What the volume holds, which sets the per-axis scale of a non-cubic
         box (see :func:`_isotropic_half_widths`). Default "real".
+    z_rows : slice, optional
+        Only these output z rows (see :func:`affine_sampling_grid`).
 
     Returns
     -------
@@ -213,7 +225,7 @@ def _relion_rotation_grid(
     # translate the grid
     offset = center.squeeze(1) + theta[..., -1] - center.bmm(A).squeeze(1)
     composed = torch.cat([A.transpose(1, 2), offset.unsqueeze(-1)], dim=-1)
-    return affine_sampling_grid(composed, nz, ny, nx, align_corners)
+    return affine_sampling_grid(composed, nz, ny, nx, align_corners, z_rows)
 
 
 def _translation_per_axis(
@@ -265,6 +277,7 @@ def rotation_sampling_grid(
     origin: Literal["relion", "center"] = "relion",
     align_corners: bool = False,
     domain: Literal["real", "fourier"] = "real",
+    z_rows: slice | None = None,
 ) -> torch.Tensor:
     """
     Sampling grid for an isotropic rotation and translation of a (Z, Y, X) volume.
@@ -292,10 +305,14 @@ def rotation_sampling_grid(
         box. A "fourier" grid is meant for a translation-free `theta`, since a
         spectrum is displaced by a phase ramp instead. Default "real".
 
+    z_rows : slice, optional
+        Only these output z rows, bit for bit the whole grid's rows.
+
     Returns
     -------
     torch.Tensor
-        Sampling grid, shape (B, nz, ny, nx, 3), last axis (x, y, z).
+        Sampling grid, shape (B, nz, ny, nx, 3), last axis (x, y, z); ``nz``
+        is the number of `z_rows` when given.
 
     Notes
     -----
@@ -315,9 +332,9 @@ def rotation_sampling_grid(
         t = _translation_per_axis(theta[..., 3], nz, ny, nx, align_corners)
         theta = torch.cat([theta[..., :3], t.unsqueeze(-1)], dim=-1)
     if origin == "relion":
-        return _relion_rotation_grid(theta, nz, ny, nx, align_corners, domain)
+        return _relion_rotation_grid(theta, nz, ny, nx, align_corners, domain, z_rows)
     if cubic:
-        return affine_sampling_grid(theta, nz, ny, nx, align_corners)
+        return affine_sampling_grid(theta, nz, ny, nx, align_corners, z_rows)
     # PyTorch centre: ((g * s) @ R.T) / s + t  ==  g @ A + t
     t = theta[..., 3]
     scale = torch.tensor(
@@ -328,7 +345,7 @@ def rotation_sampling_grid(
     R = theta[..., :3]
     A = scale.view(1, 3, 1) * R.transpose(1, 2) * (1.0 / scale).view(1, 1, 3)
     composed = torch.cat([A.transpose(1, 2), t.unsqueeze(-1)], dim=-1)
-    return affine_sampling_grid(composed, nz, ny, nx, align_corners)
+    return affine_sampling_grid(composed, nz, ny, nx, align_corners, z_rows)
 
 
 def rotate_volume(
@@ -338,6 +355,7 @@ def rotate_volume(
     padding_mode: Literal["zeros", "border", "reflection"] = "border",
     align_corners: bool = False,
     domain: Literal["real", "fourier"] = "real",
+    z_rows: slice | None = None,
 ) -> torch.Tensor:
     """
     Rotates a single 3D volume based on the batch of 3x4 affine transform matrices.
@@ -370,11 +388,16 @@ def rotate_volume(
         "fourier" when `V` is one part of an fftshifted spectrum, as
         :func:`rotate_volume_fourier` passes it; see
         :func:`rotation_sampling_grid`. Default "real".
+    z_rows : slice, optional
+        Only these z rows of the output, bit for bit the rows of the whole
+        rotation (the grid is elementwise and ``grid_sample`` per voxel), at
+        their share of its cost.
 
     Returns
     -------
     V_rotated : torch.Tensor
-         The rotated volumes. Shape (B, Z, Y, X).
+         The rotated volumes. Shape (B, Z, Y, X), ``Z`` the number of
+         `z_rows` when given.
     """
 
     B = theta.size(0)
@@ -382,7 +405,7 @@ def rotate_volume(
 
     def sample(vol: torch.Tensor, theta_b: torch.Tensor) -> torch.Tensor:
         grid = rotation_sampling_grid(
-            theta_b, nz, ny, nx, origin, align_corners, domain
+            theta_b, nz, ny, nx, origin, align_corners, domain, z_rows
         )
         vin = vol[None, None].expand(theta_b.shape[0], 1, nz, ny, nx)
         return F.grid_sample(
@@ -699,3 +722,65 @@ def build_affine_matrix(R: torch.Tensor, T: torch.Tensor | None = None) -> torch
     Tprime[:, 2] = R[:, 2, 0] * T[:, 0] + R[:, 2, 1] * T[:, 1] + R[:, 2, 2] * T[:, 2]
     theta = torch.concat([R, Tprime.unsqueeze(2)], dim=-1)
     return theta
+
+
+def fold_subvoxel_offsets(
+    theta: torch.Tensor,
+    positions: torch.Tensor,
+    pixel_size: float,
+    template_shape: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Move each copy's sub-voxel offset into the affine that resamples it.
+
+    :func:`~specter.arrays.insert_particles_into_micrograph` stamps at whole voxels, so on its
+    own a copy lands up to half a voxel from its recorded position on every
+    axis. A rotated copy is resampled anyway, and a translation in the same
+    affine costs nothing: this splits each position into the whole voxel the
+    copy is stamped at and the remainder, which the rotation then applies.
+
+    Parameters
+    ----------
+    theta : torch.Tensor
+        Affine matrices from :func:`~specter.rotations.build_affine_matrix`,
+        shape (N, 3, 4), applied to the template by
+        :func:`~specter.rotations.rotate_volume` (``origin="relion"``).
+    positions : torch.Tensor
+        Copy centres (x, y, z) in physical units, origin at the canvas centre,
+        shape (N, 3) or (N, 2) (z taken as zero).
+    pixel_size : float
+        Voxel size, in the units of `positions`.
+    template_shape : sequence of int
+        Shape (Z, Y, X) of the volume `theta` will be applied to; the
+        translation is normalised by its x width.
+
+    Returns
+    -------
+    theta : torch.Tensor
+        The affines with the remainder added as a lab-frame displacement,
+        shape (N, 3, 4).
+    positions_whole : torch.Tensor
+        Positions rounded to whole voxels, in physical units, shape (N, 3),
+        to pass to :func:`~specter.arrays.insert_particles_into_micrograph`.
+
+    Notes
+    -----
+    ``build_affine_matrix(R, T)`` displaces the density by ``-T`` in the lab
+    frame whatever ``R`` is, by pre-rotating ``T``; the remainder ``f`` is
+    therefore added as ``R @ (-f)`` in the normalised units of
+    :func:`~specter.rotations.translations_angstrom_to_torch`, on top of any
+    translation `theta` already carries. The rounding is the one
+    :func:`~specter.arrays.insert_particles_into_micrograph` applies, so the two parts add
+    back to the position exactly. Trilinear resampling conserves the first
+    moment of a shifted density, so the copy's centroid lands on its position
+    to interpolation accuracy rather than to the nearest voxel.
+    """
+    if positions.shape[1] == 2:
+        positions = torch.cat([positions, positions.new_zeros(len(positions), 1)], 1)
+    voxels = positions / pixel_size
+    whole = voxels.round()
+    remainder = (voxels - whole).to(device=theta.device, dtype=theta.dtype)
+    shift = translations_angstrom_to_torch(-remainder, int(template_shape[-1]), 1.0)
+    R = theta[..., :3]
+    t = theta[..., 3] + torch.einsum("bij,bj->bi", R, shift)
+    return torch.cat([R, t.unsqueeze(-1)], dim=-1), whole * pixel_size

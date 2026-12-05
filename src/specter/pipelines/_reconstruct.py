@@ -11,7 +11,7 @@ turn that class into a command:
   the same name, so the mapping is mechanical and stays that way.
 - **Device parsing.** The rest of the CLI spells devices as strings
   (`"cuda:1"`, `"0,1"`); `Ghostbuster.run` wants a GPU index, a list of them,
-  or `"cpu"`. `DeviceSpec.lightning_target` draws exactly that distinction
+  or `"cpu"`. `DeviceSpec.ghostbuster_target` draws exactly that distinction
   from the one shared grammar, so there is no second spelling.
 - **A run directory.** Every run is numbered and tracked through
   `specter.jobs` -- there is no untracked mode, the way neither RELION nor
@@ -45,8 +45,6 @@ turn that class into a command:
 from __future__ import annotations
 
 import dataclasses
-import math
-import itertools
 import multiprocessing
 import queue
 import time
@@ -77,6 +75,7 @@ _NON_GHOSTBUSTER_FIELDS = frozenset(
         "device",
         "solver",
         "solver_iterations",
+        "solver_batchsize",
         "project",
         "job_id",
         "output_dir",
@@ -183,7 +182,7 @@ def run_reconstruction(config: ReconstructionConfig) -> None:
             kwargs = _ghostbuster_kwargs(config)
             device = parse_device(
                 resolve_available_device(config.device)
-            ).lightning_target()
+            ).ghostbuster_target()
             model = _fit(job.create(Ghostbuster, **kwargs), config, device)
             if model is not None:
                 summary = model.results_summary()
@@ -210,8 +209,8 @@ def _fit(
 
     Returns the trained `Reconstructor` (both `Ghostbuster.run` and
     `.test_run` already return it) -- `None` only if the run itself never
-    calls into Lightning, which does not currently happen but would leave a
-    caller checking ``model is not None`` correctly no-op instead of crashing.
+    trains, which does not currently happen but would leave a caller
+    checking ``model is not None`` correctly no-op instead of crashing.
     """
     if config.test_run:
         return ghostbuster.test_run(bin_factor=config.bin_factor, device=device)
@@ -250,7 +249,7 @@ def _run_single_halfset(
     from specter.ghostbuster import Ghostbuster
     from specter.jobs._job import _serialize_value
 
-    device = parse_device(resolve_available_device(config.device)).lightning_target()
+    device = parse_device(resolve_available_device(config.device)).ghostbuster_target()
     kwargs = _ghostbuster_kwargs(config)
     model = _fit(Ghostbuster(run_dir=run_dir, **kwargs), config, device)
     assert config.halfset in ("A", "B")
@@ -323,6 +322,30 @@ def _collect_halfset_result(
                 return None
 
 
+def _half_devices(devices: Sequence[str]) -> tuple[list[str], list[str]]:
+    """
+    The devices halfsets A and B run on: alternate entries of the pool.
+
+    A takes ``devices[0::2]`` and B ``devices[1::2]``, so two devices give
+    one each and eight give four each; an odd pool gives A the extra one.
+    One device is shared, the halves then running one after the other.
+
+    Parameters
+    ----------
+    devices : sequence of str
+        The pool, as `specter.devices.DeviceSpec.devices` spells it.
+
+    Returns
+    -------
+    tuple of list of str
+        A's devices and B's.
+    """
+    devices = list(devices)
+    if len(devices) < 2:
+        return devices, devices
+    return devices[0::2], devices[1::2]
+
+
 def _run_both_halfsets(
     config: ReconstructionConfig,
     run_dir: Path,
@@ -332,14 +355,17 @@ def _run_both_halfsets(
     """
     Reconstruct halfsets A and B as separate worker processes.
 
-    Runs them in parallel, one per device, when at least two devices are
-    given. With only one device, runs them sequentially instead of spawning
-    both onto it at once -- concurrent training memory on a single GPU isn't
-    calibrated the way `specter.memory`'s forward-pass estimate is (that
-    model covers `Specimen.scatter`'s batched generation, not `Reconstructor`'s
-    training footprint of gradients + optimizer state), so contending for one
-    GPU's memory risks an OOM crash partway through a multi-hour run. Extra
-    devices beyond the first two are unused -- there are only two halfsets.
+    Runs them in parallel when at least two devices are given, the pool
+    split between them by `_half_devices`; a half given several devices
+    runs data-parallel across them, in a process group of its own, which
+    the half's worker opens (`specter.ghostbuster._training.run_on_ranks`),
+    so the two halves' groups never meet. With only one device, runs the
+    halves sequentially instead of spawning both onto it at once --
+    concurrent training memory on a single GPU isn't calibrated the way
+    `specter.memory`'s forward-pass estimate is (that model covers
+    `Specimen.scatter`'s batched generation, not `Reconstructor`'s training
+    footprint of gradients + optimizer state), so contending for one GPU's
+    memory risks an OOM crash partway through a multi-hour run.
 
     Each worker's result is retrieved from the shared `Queue` (via
     `_collect_halfset_result`) before this function joins it, not after: a
@@ -380,9 +406,11 @@ def _run_both_halfsets(
     halfsets: tuple[Literal["A"], Literal["B"]] = ("A", "B")
     half_configs = [
         dataclasses.replace(
-            config, halfset=cast(Literal["A", "B"], halfset), device=device
+            config,
+            halfset=cast(Literal["A", "B"], halfset),
+            device=",".join(pool),
         )
-        for halfset, device in zip(halfsets, itertools.cycle(devices))
+        for halfset, pool in zip(halfsets, _half_devices(devices), strict=True)
     ]
 
     results: dict[str, dict[str, Any]] = {}
@@ -457,39 +485,25 @@ def _compute_and_save_gold_standard_fsc(
     masked : str or None
         The same inside `mask`; None without one.
     check : dict or None
-        `ghostbuster._converge.mask_check` of `mask` on these half-maps:
+        `ghostbuster._resolution.mask_check` of `mask` on these half-maps:
         the noise-substituted ("corrected") resolution and whether the mask
         is too tight, its FSC curve dropped; None without a mask.
     """
     import matplotlib.pyplot as plt
-    import mrcfile
-    import torch
+    from ..io import read_mrc
+    from ..plots import HALFMAP_FSC_THRESHOLD, fsc_curve, plot_fsc_curves
 
-    from ..plots import HALFMAP_FSC_THRESHOLD, plot_halfmap_fsc, resolution_between
+    vol_a, voxel_size = read_mrc(run_dir / f"volume_A{suffix}.mrc")
+    vol_b, _ = read_mrc(run_dir / f"volume_B{suffix}.mrc")
 
-    with mrcfile.open(str(run_dir / f"volume_A{suffix}.mrc")) as mrc:
-        vol_a = torch.as_tensor(mrc.data.copy())
-        voxel_size = float(mrc.voxel_size.x)
-    with mrcfile.open(str(run_dir / f"volume_B{suffix}.mrc")) as mrc:
-        vol_b = torch.as_tensor(mrc.data.copy())
-
-    fig, resolutions = plot_halfmap_fsc(
-        [vol_a],
-        [vol_b],
-        voxel_size=voxel_size,
-        labels=[label],
-        mask=mask,
-        show=False,
+    curve = fsc_curve(vol_a, vol_b, voxel_size, HALFMAP_FSC_THRESHOLD, mask)
+    fig = plot_fsc_curves(
+        [curve], [label], voxel_size, HALFMAP_FSC_THRESHOLD, "Half-map FSCs"
     )
-    assert fig is not None
-    masked = None
     check = None
     if mask is not None:
-        from ..ghostbuster._converge import mask_check
+        from ..ghostbuster._resolution import mask_check
 
-        masked = resolution_between(
-            vol_a, vol_b, voxel_size, HALFMAP_FSC_THRESHOLD, mask
-        )
         check = mask_check(vol_a, vol_b, mask, voxel_size)
         corrected = check.pop("corrected_fsc")
         n = vol_a.shape[-1]
@@ -506,7 +520,7 @@ def _compute_and_save_gold_standard_fsc(
         ax.legend(frameon=True, fontsize=8, loc="upper right", framealpha=0.8)
     fig.savefig(run_dir / f"fsc_gold_standard{suffix}.png")
     plt.close(fig)
-    return resolutions[0], masked, check
+    return curve.resolution, curve.resolution_masked, check
 
 
 def _uses_converged_solver(config: ReconstructionConfig) -> bool:
@@ -533,22 +547,6 @@ def _uses_converged_solver(config: ReconstructionConfig) -> bool:
     return True
 
 
-def _load_volume(path: Path) -> tuple[Any, float]:
-    import mrcfile
-    import torch
-
-    with mrcfile.open(str(path), permissive=True) as mrc:
-        return torch.as_tensor(mrc.data.astype("float32")), float(mrc.voxel_size.x)
-
-
-def _write_volume(path: Path, volume: Any, voxel_size: float) -> None:
-    import mrcfile
-
-    with mrcfile.new(str(path), overwrite=True) as mrc:
-        mrc.set_data(volume.detach().cpu().numpy().astype("float32"))
-        mrc.voxel_size = voxel_size
-
-
 def _user_mask(config: ReconstructionConfig, shape: tuple[int, ...]) -> Any:
     """
     `fsc_mask` as a tensor when it is a map on the reconstruction's grid.
@@ -558,9 +556,11 @@ def _user_mask(config: ReconstructionConfig, shape: tuple[int, ...]) -> Any:
     masked resolution: that warns, except under `test_run`, whose binning
     is expected to leave a full-size mask mismatched.
     """
+    from ..io import read_mrc
+
     if config.fsc_mask is None:
         return None
-    mask, _ = _load_volume(Path(config.fsc_mask))
+    mask, _ = read_mrc(Path(config.fsc_mask))
     if tuple(mask.shape) == tuple(shape):
         return mask
     if not config.test_run:
@@ -579,20 +579,21 @@ def _wiener_prior(config: ReconstructionConfig, run_dir: Path) -> dict[str, Any]
     The SSNR the prior is built from: the Adam half-maps' masked FSC.
 
     The mask is `fsc_mask` when it is a map on this grid, and otherwise the
-    auto-tightened mask of `ghostbuster._converge.auto_mask`, written to
+    auto-tightened mask of `ghostbuster._resolution.auto_mask`, written to
     ``mask_auto.mrc``. The record goes into ``job.json``, the run's only
     JSON file.
     """
-    from ..ghostbuster._converge import auto_mask, masked_fsc, ssnr_from_fsc
+    from ..ghostbuster._resolution import auto_mask, masked_fsc, ssnr_from_fsc
+    from ..io import read_mrc, write_mrc
 
-    vol_a, voxel_size = _load_volume(run_dir / "volume_A_adam.mrc")
-    vol_b, _ = _load_volume(run_dir / "volume_B_adam.mrc")
+    vol_a, voxel_size = read_mrc(run_dir / "volume_A_adam.mrc")
+    vol_b, _ = read_mrc(run_dir / "volume_B_adam.mrc")
     mask = _user_mask(config, tuple(vol_a.shape))
     source = config.fsc_mask if mask is not None else "auto"
     tightening: dict[str, Any] = {}
     if mask is None:
         mask, tightening = auto_mask(vol_a, vol_b, voxel_size)
-        _write_volume(run_dir / "mask_auto.mrc", mask, voxel_size)
+        write_mrc(run_dir / "mask_auto.mrc", mask, voxel_size)
     fsc = masked_fsc(vol_a, vol_b, mask)
     record = {
         "mask": source,
@@ -605,32 +606,11 @@ def _wiener_prior(config: ReconstructionConfig, run_dir: Path) -> dict[str, Any]
     return record
 
 
-def _write_support_mask(run_dir: Path) -> Path:
-    """
-    The soft mask the converged solve confines the map to, from the Adam halves.
-
-    `ghostbuster._converge.support_mask`: CryoSPARC's refinement-mask
-    defaults. Written to ``mask_support.mrc``.
-    """
-    from ..ghostbuster._converge import support_mask
-
-    vol_a, voxel_size = _load_volume(run_dir / "volume_A_adam.mrc")
-    vol_b, _ = _load_volume(run_dir / "volume_B_adam.mrc")
-    mask, _ = support_mask(vol_a, vol_b, voxel_size)
-    path = run_dir / "mask_support.mrc"
-    _write_volume(path, mask, voxel_size)
-    return path
-
-
 def _run_converged_halfset(
     config: ReconstructionConfig,
     run_dir: Path,
     result_queue: multiprocessing.Queue[tuple[str, dict[str, Any]]],
     ssnr: list[float],
-    absorption_resolution: float | None = None,
-    support_path: str | None = None,
-    noise_weighting: bool = False,
-    amplitude_contrast_in_ctf: bool = False,
 ) -> None:
     """
     Solve one halfset to convergence from its Adam map; a spawn worker.
@@ -642,17 +622,20 @@ def _run_converged_halfset(
     import logging
 
     import numpy as np
-    import torch
 
     import specter
     from specter.ghostbuster import Ghostbuster
-    from specter.ghostbuster._converge import ConvergedSolver
+    from specter.ghostbuster._converge import solve_on_devices
+    from specter.ghostbuster._run_helpers import torch_devices
+    from specter.io import write_mrc
     from specter.jobs._job import _serialize_value
 
     assert config.halfset in ("A", "B")
     h = config.halfset
     specter.set_verbosity(logging.INFO)
-    device = torch.device(parse_device(resolve_available_device(config.device)).primary)
+    devices = torch_devices(
+        parse_device(resolve_available_device(config.device)).ghostbuster_target()
+    )
     kwargs = _ghostbuster_kwargs(config)
     # The Adam map is the start, as it is; references are not needed.
     kwargs.update(
@@ -668,48 +651,19 @@ def _run_converged_halfset(
     else:
         images, voxel_size = gb._images, gb._voxel_size
     model, _ = gb._build_reconstructor_and_loader(images, voxel_size, 1)
-    model = model.to(device)
-    amplitude_contrast = float(model.propagation.alpha)
-    if amplitude_contrast_in_ctf:
-        # Amplitude contrast as the transfer function's phase offset on the
-        # scattered wave, arcsin(a), as a linear CTF applies it, rather than
-        # as absorption in the specimen: the same image for a weak object
-        # except at zero frequency, where absorption would darken an image
-        # whose mean the stack's normalisation has already removed.
-        model.propagation = dataclasses.replace(model.propagation, alpha=0.0)
-        model.phaseshift.data += math.asin(amplitude_contrast)
-        amplitude_contrast = 0.0
-    if absorption_resolution is not None:
-        # The absorption map takes the amplitude contrast's place; the start
-        # carries the Adam fit's absorption over into it.
-        model.propagation = dataclasses.replace(model.propagation, alpha=0.0)
-    support = None
-    if support_path is not None:
-        support, _ = _load_volume(Path(support_path))
-        if tuple(support.shape) != tuple(model.V.shape[-3:]):
-            # test_run bins the images, and the mask was made at full size.
-            support = torch.nn.functional.interpolate(
-                support[None, None], size=tuple(model.V.shape[-3:]), mode="trilinear"
-            )[0, 0]
-    solver = ConvergedSolver(
+    n_iter = 1 if config.test_run else config.solver_iterations
+    result = solve_on_devices(
         model,
         images,
         np.asarray(ssnr),
-        support=support,
-        noise_weighting=noise_weighting,
+        n_iter,
+        devices,
+        batchsize=config.solver_batchsize,
         seed=0 if h == "A" else 1,
         label=h,
-        absorption_resolution=absorption_resolution,
-        amplitude_contrast=amplitude_contrast,
     )
-    n_iter = 1 if config.test_run else config.solver_iterations
-    result = solver.solve(model.V.detach(), n_iter)
-    _write_volume(run_dir / f"volume_{h}_filtered.mrc", result.volume, voxel_size)
-    _write_volume(run_dir / f"volume_{h}.mrc", result.unfiltered, voxel_size)
-    if result.absorption is not None:
-        _write_volume(
-            run_dir / f"volume_{h}_absorption.mrc", result.absorption, voxel_size
-        )
+    write_mrc(run_dir / f"volume_{h}_filtered.mrc", result.volume, voxel_size)
+    write_mrc(run_dir / f"volume_{h}.mrc", result.unfiltered, voxel_size)
     summary = {
         "iterations": result.log,
         **{k: v for k, v in result.info.items() if k != "ssnr"},
@@ -742,8 +696,6 @@ def _converge_halfsets(config: ReconstructionConfig, run_dir: Path) -> dict[str,
         f"(Adam half-map FSC {resolution_adam_masked} masked, {resolution_adam} "
         f"unmasked; mask: {prior['mask']})"
     )
-    # A support mask (`_write_support_mask`) is not applied: on EMPIAR-10083
-    # it improved the bands below 3.6 Å and lowered the top band.
     logs = _run_both_halfsets(
         config,
         run_dir,
@@ -822,11 +774,13 @@ def _report_mask(
     on the grid, else ``mask_auto.mrc``); otherwise `fsc_mask` when it is on
     the grid, else none.
     """
+    from ..io import read_mrc
+
     if converged is not None:
         source = converged["prior"]["mask"]
         path = run_dir / "mask_auto.mrc" if source == "auto" else Path(source)
-        return _load_volume(path)[0], source
-    with_shape = _load_volume(run_dir / "volume_A.mrc")[0].shape
+        return read_mrc(path)[0], source
+    with_shape = read_mrc(run_dir / "volume_A.mrc")[0].shape
     mask = _user_mask(config, tuple(with_shape))
     return mask, (config.fsc_mask if mask is not None else None)
 
@@ -847,6 +801,9 @@ def _run_gold_standard(config: ReconstructionConfig, base_dir: str) -> Path:
     ----------
     config : ReconstructionConfig
         Run configuration with ``halfset="gold"``.
+    base_dir : str
+        Root directory the run's `Job` is opened under, passed to
+        `specter.jobs.Job` as ``base_dir``.
 
     Returns
     -------

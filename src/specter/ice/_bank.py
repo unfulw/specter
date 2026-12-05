@@ -13,8 +13,7 @@ import math
 import os
 from typing import TYPE_CHECKING
 
-import lightning as L
-import matplotlib.figure
+from .._device_module import DeviceModule
 import torch
 
 
@@ -24,20 +23,17 @@ from ..arrays import (
 from ..progress import track
 from ..rotations import random_rotation_matrix_from_generator
 from ._energy import mlbop_energy_summary
-from ..potential import (
-    potential_from_deltas,
-)
-from ._kernels import build_water_kernel
+from ._kernels import build_water_kernel, ice_potential_from_deltas
 from specter.options import IceModel, ScatteringFactors
 
 if TYPE_CHECKING:
-    pass
+    import matplotlib.figure
 
 from ._library import FIXED_POINT_ENCODING, decode_positions, default_ice_cache_dir
 from ._tiling import _IceTiling
 
 
-class IceBank(_IceTiling, L.LightningModule):
+class IceBank(_IceTiling, DeviceModule):
     """
     Draws randomly rotated, randomly translated ice sub-volumes from a
     library of pre-generated ice coordinate configurations.
@@ -45,7 +41,7 @@ class IceBank(_IceTiling, L.LightningModule):
     Each cached config is a single :class:`GradientSKIcemaker` run's
     positions, converged under the standard MLBOP recipe (see
     :func:`build_ice_cache`) and stored as a periodic cubic cell. Since
-    generation is a one-time cost (~tens of minutes for a production-scale
+    generation is a one-time cost (minutes for a production-scale
     config), this class turns "get a new, statistically independent ice
     volume" into a request costing single-digit milliseconds on GPU: pick a
     cached config, pick a random rotation and a random center, gather
@@ -217,6 +213,9 @@ class IceBank(_IceTiling, L.LightningModule):
         ----------
         crop_extent : tuple of float
             Requested ``(box_x, box_y, box_z)`` in Å.
+        generator : torch.Generator, optional
+            Source of the config choice, rotation and translation draws, made
+            on the generator's device. Default is the global RNG.
 
         Returns
         -------
@@ -414,11 +413,8 @@ class IceBank(_IceTiling, L.LightningModule):
         )
         assert self.current_icedeltas is not None
         kernel = self._get_kernel(dx)
-        return potential_from_deltas(
-            self.current_icedeltas.to(device),
-            kernel.to(device),
-            backend="auto",
-            boundary="periodic",
+        return ice_potential_from_deltas(
+            self.current_icedeltas.to(device), kernel.to(device)
         )
 
     def mlbop_energy(self, pbc: bool = False) -> dict[str, float]:

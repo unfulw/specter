@@ -88,8 +88,10 @@ def fourier_crop(
     # FFT with DC at center
     images_f = fft2(images, shift=True)
 
-    # Center crop in Fourier space
-    start_idx = (H - output_size) // 2
+    # Center crop in Fourier space: DC sits at H // 2 and must land on
+    # output_size // 2, which (H - output_size) // 2 misses by one for an
+    # even box cropped to an odd one.
+    start_idx = H // 2 - output_size // 2
     end_idx = start_idx + output_size
     images_f_cropped = images_f[:, start_idx:end_idx, start_idx:end_idx]
 
@@ -108,66 +110,6 @@ def fourier_crop(
     actual_pixel_size = current_pixel_size * H / output_size
 
     return resampled, actual_pixel_size
-
-
-def downsample(
-    images: torch.Tensor, bin_factor: int = 2, method: str = "fft"
-) -> torch.Tensor:
-    """
-    Downsample images using FFT or average pooling.
-
-    Parameters
-    ----------
-    images : torch.Tensor
-        Input images.
-    bin_factor : int, optional
-        Binning factor. Default is 2.
-    method : str, optional
-        Downsampling method ('fft' or 'avgpool'). Default is 'fft'.
-
-    Returns
-    -------
-    images_bin : torch.Tensor
-        Downsampled images.
-    """
-    if method == "fft":
-        N = images.shape[-1]
-        n = N // bin_factor
-        images_bin = ifft2(
-            fft2(images, shift=True)[
-                :,
-                N // 2 - n // 2 : N // 2 - n // 2 + n,
-                N // 2 - n // 2 : N // 2 - n // 2 + n,
-            ],
-            shift=True,
-        ).real
-    elif method == "avgpool":
-        avgpool = torch.nn.AvgPool2d(bin_factor, stride=bin_factor)
-        images_bin = avgpool(images) * bin_factor**2
-    return images_bin
-
-
-def centered_pad(data: torch.Tensor, target_shape: Sequence[int]) -> torch.Tensor:
-    """
-    Pad a tensor to a target shape, symmetrically.
-
-    Parameters
-    ----------
-    data : torch.Tensor
-        Input tensor.
-    target_shape : Sequence of int
-        Target shape for padding.
-
-    Returns
-    -------
-    padded : torch.Tensor
-        Padded tensor.
-    """
-    pad = []
-    for size, tgt in zip(reversed(data.shape), reversed(target_shape)):
-        diff = tgt - size
-        pad.extend([diff // 2, diff - diff // 2])
-    return F.pad(data, pad)
 
 
 def compute_nz(base_nz: int, ice_thickness: float | None, pixel_size: float) -> int:
@@ -194,6 +136,25 @@ def compute_nz(base_nz: int, ice_thickness: float | None, pixel_size: float) -> 
     if ice_thickness is None or ice_thickness < base_nz * pixel_size:
         return base_nz
     return int(ice_thickness // pixel_size)
+
+
+def padded_nxy(nxy: int, pad_fft: bool) -> int:
+    """
+    Lateral size of a box after `pad_volume`'s FFT margin.
+
+    Parameters
+    ----------
+    nxy : int
+        Lateral size before padding, in pixels.
+    pad_fft : bool
+        Whether the ``nxy // 2`` margin is added on each side.
+
+    Returns
+    -------
+    int
+        ``nxy + 2 * (nxy // 2)`` with the margin, else `nxy`.
+    """
+    return nxy + (nxy // 2) * 2 if pad_fft else nxy
 
 
 def pad_volume(
@@ -367,7 +328,7 @@ def clip_insert_bounds(
 
     Shared low-level geometry for "stamp a local array into a big one at an
     arbitrary center, cropping whatever falls outside" -- used by
-    crowding.py (batched, centered coordinates, additive merge) and
+    arrays._stamp (batched, centered coordinates, additive merge) and
     specimen/tomogram/generator.py (one array at a time, absolute
     coordinates, max merge). Only the index arithmetic lives here; callers
     own the actual merge (`+=`, `torch.maximum`, ...) since that differs by
@@ -414,6 +375,11 @@ def center_crop(
     """
     Center crop a tensor along the specified axes (supports negative axes).
 
+    The centre is the ``fftshift`` one: index ``L // 2`` of an axis of
+    length ``L`` lands at index ``size // 2`` of the crop, whatever the two
+    lengths' parities. (``(L - size) // 2`` as the start would put it one
+    index off when an even axis is cropped to an odd size.)
+
     Parameters
     ----------
     data : torch.Tensor
@@ -452,7 +418,7 @@ def center_crop(
         L = data.shape[d]
         if cs > L:
             raise ValueError(f"Crop size {cs} is larger than axis {d} length {L}")
-        start = (L - cs) // 2
+        start = L // 2 - cs // 2
         slices[d] = slice(start, start + cs)
 
     return data[tuple(slices)]

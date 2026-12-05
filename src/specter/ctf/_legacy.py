@@ -48,11 +48,13 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from .._defaults import DELTA_I_I, DELTA_V_V, ENERGY_SPREAD_EV
+from ..aberrations import resolve_phase_plate
 from ..constants import energy_to_wavelength
 from ._parameters import CTFParameters
 from ._transfer import TransferFunction
 from ._units import zernike_rho_max
-from specter.options import AberrationModel
+from specter.options import AberrationModel, PhasePlate
 
 
 #: Keys `aberrations.Aberration` accepts that this adapter has no mapping for.
@@ -97,6 +99,7 @@ def ctf_params_dict_to_parameters(
     image_shape: tuple[int, int],
     voltage: float,
     lpp_params: dict[str, float] | None = None,
+    amplitude_contrast: float = 0.0,
 ) -> CTFParameters:
     """Convert a legacy Å/radian-based ``ctf_params`` dict (the
     ``aberrations.Aberration`` / ``imaging.CTF.params`` convention)
@@ -137,6 +140,9 @@ def ctf_params_dict_to_parameters(
         set (regardless of whether it's zero, absent, or a stale nonzero
         leftover in ``ctf_params``) rather than raising
         ``CTFParameters``'s own mutual-exclusivity error.
+    amplitude_contrast : float, optional
+        Amplitude contrast fraction, in [0, 1], passed straight through to
+        ``CTFParameters``. Default 0.0 (see ``CTFParameters`` for why).
 
     Returns
     -------
@@ -218,6 +224,7 @@ def ctf_params_dict_to_parameters(
         odd_zernike=odd_zernike or None,
         lpp_params=lpp_params,
         dose=dose,
+        amplitude_contrast=amplitude_contrast,
     )
 
 
@@ -254,6 +261,14 @@ class LegacyAberrationAdapter(nn.Module):
         a single shared laser-instrument config, never per-particle. If
         set, overrides ``ctf_params["phaseshift"]`` on every call (see
         :func:`ctf_params_dict_to_parameters`).
+    phase_plate : {"ideal", "volta", "laser"}, optional
+        The phase-plate model, forwarded to :class:`TransferFunction`.
+        ``"laser"`` requires ``lpp_params`` and the other two refuse them.
+        None (default) infers ``"laser"`` from ``lpp_params`` and
+        ``"ideal"`` without them, as before the option existed.
+    phase_plate_cuton : float, optional
+        The Volta cut-on in 1/Å, ``"volta"`` only. None takes 0.005, the
+        default of Parakeet 0.4.7.
 
     References
     ----------
@@ -275,14 +290,21 @@ class LegacyAberrationAdapter(nn.Module):
         bfactor: float | torch.Tensor | None = None,
         convergence_angle: float | None = None,
         cc: float | None = None,
-        energy_spread: float = 0.7,
-        deltaV_V: float = 0.06e-6,
-        deltaI_I: float = 0.01e-6,
+        energy_spread: float = ENERGY_SPREAD_EV,
+        deltaV_V: float = DELTA_V_V,
+        deltaI_I: float = DELTA_I_I,
         dose_envelope: bool = False,
         dose_weighted: bool = True,
         lpp_params: dict[str, float] | None = None,
+        amplitude_contrast: float = 0.0,
+        phase_plate: PhasePlate | None = None,
+        phase_plate_cuton: float | None = None,
     ) -> None:
         super().__init__()
+        phase_plate, phase_plate_cuton = resolve_phase_plate(
+            phase_plate, phase_plate_cuton, lpp_params
+        )
+        self.amplitude_contrast = amplitude_contrast
         self.pixel_size = pixel_size
         self.voltage = voltage
         self.image_shape = (n_pixels, n_pixels)
@@ -300,6 +322,8 @@ class LegacyAberrationAdapter(nn.Module):
             deltaI_I=deltaI_I,
             dose_envelope=dose_envelope,
             dose_weighted=dose_weighted,
+            phase_plate=phase_plate,
+            phase_plate_cuton=phase_plate_cuton,
         )
 
     def forward(
@@ -311,5 +335,6 @@ class LegacyAberrationAdapter(nn.Module):
             self.image_shape,
             self.voltage,
             lpp_params=self.lpp_params,
+            amplitude_contrast=self.amplitude_contrast,
         )
         return self.transfer_function_module(exitwave, params)

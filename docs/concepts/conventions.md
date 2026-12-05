@@ -17,7 +17,7 @@ themselves, such as the meaning of the Euler angles of RELION (Scheres
 !!! info "Source"
     `specter.constants`, `specter.fft`, `specter.rotations`,
     `specter.aberrations._functions`, `specter.scattering`,
-    `specter.microscope`, `specter.io`.
+    `specter.detectors`, `specter.io`.
 
 ## Units
 
@@ -80,7 +80,7 @@ frame and renders at that position:
   proteins, filament subunits, tubulin dimers and transmembrane proteins) are
   added at the nearest whole voxel, and the remainder, at most half a voxel
   per axis, is applied by the affine resample that rotates them
-  (`crowding.fold_subvoxel_offsets`).
+  (`rotations.fold_subvoxel_offsets`).
 - Gold beads are built with the remainder already applied to their atoms and
   boundary (`BeadGenerator.generate(offset_xyz=...)`), since resampling a
   finished bead would blur its lattice.
@@ -162,18 +162,33 @@ Conversion into `specter`'s representation:
 
 ## Applying a pose: real space or Fourier space
 
-You apply a pose to a volume by one of three methods, selected by the
+You apply a pose to a volume by one of four methods, selected by the
 `rotate_mode` field of the `Propagation` settings group, passed as
 `Specimen.scatter(..., rotate_mode=...)`, or as
 `propagation=Propagation(rotate_mode=...)` to `Reconstructor` or
 `Ghostbuster`. In a TOML config or on the command line it is the flat field
-`rotate_mode` of `ParticleStackConfig` and `ReconstructionConfig`. All three
+`rotate_mode` of `ParticleStackConfig` and `ReconstructionConfig`. All four
 express the same convention and start from the same affine built above.
-`"real"` and `"fourier"` rotate the volume and differ only in where the
-interpolation happens; `"surface"` never rotates it (see
+`"exact"`, `"real"` and `"fourier"` rotate the volume; `"exact"` does so
+without interpolation (see
+[Rotating through the transform](#rotating-through-the-transform)), while
+`"real"` and `"fourier"` interpolate trilinearly and differ only in where.
+`"surface"` never rotates the volume (see
 [Sampling the Ewald surface](#sampling-the-ewald-surface)).
 
-`"real"`, the default, resamples the density with `grid_sample`, applying the
+An unset `rotate_mode` is paired with the scattering model, in simulation
+and reconstruction alike (`Propagation.rotation`), so that no pose is
+interpolated. The single-scatter models (projection, first Born, Rytov and
+the CTF model) take `"surface"`, since each is one sample of the volume's
+transform. Multislice and the kinematic model need the posed volume and take
+`"exact"`. One condition overrides the pairing: a simulated specimen
+dressed with crowding, ice, damage, per-image atom rendering or an objective
+aperture needs the posed volume, so it takes `"exact"` for every model, as
+does `absorption_model="inelastic_mfp"`. Both modes carry gradients to the
+rotation and the shift, so a reconstruction that refines poses (`lr_R`,
+`lr_T`) keeps the pairing. A `rotate_mode` that is set is used as given.
+
+`"real"` resamples the density with `grid_sample`, applying the
 rotation and the translation together in one trilinear pass. `"fourier"`
 transforms the volume, rotates the spectrum's real and imaginary parts, and
 applies the translation as a phase ramp \(\exp(-2\pi i\,\mathbf{f}\cdot
@@ -210,6 +225,93 @@ spectrum's DC term, which `fft3(..., shift=True)` places at `n // 2`. You
 reach `"center"` by folding the half-voxel offset into the same phase
 ramp; it works for cubic volumes only.
 
+### Rotating through the transform
+
+A rigid motion of a band-limited density is a rigid motion of its spectrum.
+With the posed volume \(U(\mathbf{x}) = V(R(\mathbf{x} + \mathbf{t}))\),
+
+\[
+\hat U(\mathbf{q}) = \hat V(R\,\mathbf{q})\,
+e^{2\pi i\,\mathbf{q}\cdot\mathbf{t}},
+\]
+
+where \(\hat V\) is the discrete-space Fourier transform of the volume about
+its centre voxel. `rotate_mode="exact"`
+(`specter.rotations.rotate_volume_exact`) evaluates \(\hat V\) at the rotated
+half-spectrum frequencies with a type-2 non-uniform FFT (Barnett et al. 2019;
+Shih et al. 2021), multiplies by the phase of the shift and of the move of the
+origin from voxel \(n/2\) to voxel 0, and inverts with one real FFT. No step
+resamples the grid. The spectrum is kept inside the Nyquist sphere,
+\(|\mathbf{q}| < 1/2\) cycles per voxel, the band every orientation samples
+in full; the corners of the cube beyond it are set to zero. The backward pass
+is the adjoint, a type-1 transform of the incoming gradient, so the posed
+volume is differentiable in the template. It is differentiable in the pose
+too. With \(\mathbf{w} = R\mathbf{q}\), the spectrum \(\hat V(\mathbf{w})\,
+e^{2\pi i\,\mathbf{w}\cdot\boldsymbol{\tau}}\) changes with \(\mathbf{w}\) by
+\(\nabla\hat V(\mathbf{w}) + 2\pi i\,\boldsymbol{\tau}\,\hat V(\mathbf{w})\) times the
+phase, and with the shift \(\boldsymbol{\tau}\) by \(2\pi i\,\mathbf{w}\) times the
+spectrum. The components of \(\nabla\hat V\) are the transforms of the
+volume weighted by its centred coordinates, so the backward evaluates
+\(\hat V\) and its gradient in one more batched type-2 transform at the
+points it already sets, and only when the pose requires a gradient.
+
+The reference for a rotated template is the same atoms rendered at the pose
+(`Specimen.from_atoms`). The renderer takes each voxel's average of the atomic
+potential, so its output is the band-limited potential times a box aperture,
+plus the content beyond Nyquist that the sampling folds back. The table scores
+each method against the band-limited atomic potential (Peng factors per
+element, evaluated exactly by a type-1 transform) times the same aperture,
+over eight random poses of apoferritin (22FX, \(256^3\) at 0.78 Å), as the
+ratio of the recovered to the true amplitude in a resolution shell:
+
+| Shell | per-pose render | `"exact"` | `"real"` | `"fourier"` |
+|---|---|---|---|---|
+| 8 Å | 1.000 | 0.997 | 0.969 | 0.781 |
+| 4 Å | 1.000 | 0.999 | 0.882 | 0.791 |
+| 1.56 Å (Nyquist) | 1.000 | 1.003 | 0.431 | 0.792 |
+
+The residual of the exactly rotated template equals that of the per-pose
+render in every shell (0.020 at 8 Å, 0.042 at 4 Å, 0.64 at Nyquist): both
+carry the renderer's folded content, at different orientations, and the
+rotation adds nothing to it. Trilinear interpolation in real space attenuates
+by an amount that grows with frequency and depends on the pose; in Fourier
+space it attenuates every shell by about a fifth, by an amount that depends on
+the object's distance from the box centre. 6BDF and 4HHB at 1 Å give the same
+pattern (`"real"` 0.43 at Nyquist, `"exact"` 1.00). The same holds in images
+formed by multislice and Rytov propagation, bare and in 500 Å of ice, at 100
+and 300 kV.
+
+The transform is periodic. Density that a rotation, or a rotation followed by
+a shift, carries across a face of the box re-enters on the opposite face,
+where `"real"` clips it. A template whose density stays inside the box's
+inscribed sphere loses nothing. `rotate_volume_exact` bounds the fraction
+that can cross (`specter.rotations.wrapped_fraction`) and warns when it
+exceeds 1%; below that bound the exactly rotated template was measured closer
+to the per-pose render than `"real"`, and above it a larger box is required.
+A simulated template is therefore rotated as it is: a window would delete its
+density instead of noise. A reconstruction's map is windowed instead, under
+`"exact"` and `"surface"` alike, since its corners hold only what the fit puts
+there and both modes carry them into the image (see the
+[reconstruction guide](../user-guide/reconstruction.md#pose-application)).
+
+Each call to the non-uniform FFT costs two parts: the spreading or
+interpolation, which grows with the number of points, and the fast Fourier
+transform, deconvolution and clearing of the oversampled grid, which does
+not. The second part is repeated in every call, so on the GPU
+`rotate_volume_exact` concatenates the points of as many poses as fit in an
+eighth of the device's memory, at about 56 bytes per point, and transforms
+them in one call. On an L40 at a \(300^3\) box the forward and backward passes
+take 24.5 ms per pose at five poses per call, 19.9 ms at eight and 15.7 ms at
+thirty-two. The oversampled grid is twice the box along each axis while one
+plan's grid fits in a sixteenth of the device's memory, and 1.25 times
+otherwise, which holds a quarter of the memory. At a \(432^3\) box the
+factor 2 takes 61 ms per pose and 1.25 takes 69 ms; at \(512^3\) the order
+reverses (129 against 122 ms). The forward is identical bit for bit at any grouping; the
+backward's type-1 transform accumulates with atomic additions, so it varies
+in the last bits from run to run at any grouping. On the CPU each pose is
+transformed in its own call, which keeps a pose's result independent of the
+batch it is computed in.
+
 ### Sampling the Ewald surface
 
 For the single-scatter models the slice sum that forms the exit wave is the
@@ -232,18 +334,32 @@ by a phase ramp. `rotate_mode="surface"`
 (`specter.scattering.surface_slice_sum`) evaluates the transform of the
 unrotated volume at the rotated points with a type-2 non-uniform FFT
 (Barnett et al. 2019; Shih et al. 2021), and its adjoint supplies the
-gradient, so no step resamples the grid. On poses that `"real"` applies
-without interpolating (quarter turns and whole-voxel shifts), the two agree
-to 1e-5 for all four models and both curvature signs.
+gradient, so no step resamples the grid. Only points inside the Nyquist
+sphere, \(|\mathbf{q}| < 1/2\) cycles per voxel, are sampled, the band
+`"exact"` keeps; the rest of the image's spectrum, the corners of its square
+beyond Nyquist, is zero. Beyond the sphere a rotated point leaves the cube on
+which the volume's transform is known, and the transform's value there is an
+alias of the periodic spectrum that depends on the orientation, not a
+property of the specimen. With the same band, `"surface"` and `"exact"` give
+the same exit wave to rounding (intensity correlation above 0.9999 for an
+atomic model rendered at 1 Å, at the identity and at a general pose).
 
 The method has three limits. Multislice and the kinematic model are not one
 sample of the transform and are refused. Crowding, ice, dose damage,
 per-image atom rendering and an objective aperture act on the posed volume,
 which this method never forms, so `Specimen.scatter` refuses them as well;
-it serves the bare template that `Reconstructor` scatters. No gradient flows
-to the rotation, so `Reconstructor` refuses `lr_R` under it, while shifts
-remain differentiable. Content shifted across the box edge wraps
-periodically, where `"real"` clips it.
+it serves the bare template that `Reconstructor` scatters. Content shifted
+across the box edge wraps periodically, where `"real"` clips it.
+
+The rotation and the shift are both differentiable. The spectrum at
+frequency \(\mathbf{q}\) is \(\hat V(R\mathbf{q})\), so its change with the
+rotation is \(\nabla\hat V(R\mathbf{q})\cdot(\mathrm{d}R\,\mathbf{q})\), and each
+component of \(\nabla\hat V\) is the transform of the volume weighted by
+one of its centred coordinates, \(-2\pi i\,x V\), evaluated at the same
+points. The three are computed in one batched transform, only when the
+rotations are refined. A Rytov training step at a 300-voxel box that refines
+rotations takes 5.9 ms per particle on an L40, against 13.9 ms with
+trilinear rotation and 3.6 ms with the map alone.
 
 ### Point-group averaging
 
@@ -437,6 +553,30 @@ clean` safe: the cache holds only files you can fetch again.
 the STAR file as `rlnImagePixelSize` and in the MRC header as `voxel_size`.
 Tomogram volumes, which `specter build tomogram` writes, have no
 accompanying STAR file and carry `voxel_size` in the MRC header alone.
+
+Every MRC file `specter` writes follows one header convention:
+
+- The axis order is the standard one (`mapc`, `mapr`, `maps` = 1, 2, 3), so
+  the array on disk is `(Z, Y, X)` for a volume and `(N, Y, X)` for a stack.
+- A stack of images is marked as one (space group 0, one section per cell)
+  and a volume as a volume (space group 1). A `.mrcs` file is always a stack.
+  A stack of a single image is the exception and is left unmarked, because
+  the format cannot distinguish it from a lone 2-D image and readers would
+  drop its leading axis.
+- The voxel or pixel size is recorded in Å and is the same along every axis.
+- The origin is zero. The frame of a file is its own box, whose centre is
+  voxel \(\lfloor n/2 \rfloor\) on each axis (see
+  [Canvas coordinates](#canvas-coordinates)). A potential map, a
+  reconstruction of particles simulated from it, and a map that CryoSPARC or
+  RELION wrote at the same box and voxel size therefore overlay in a viewer
+  without a translation.
+
+On reading, `specter` takes the array as stored and the voxel size from the
+header. It ignores the origin, and warns when the header declares a
+non-standard axis order, because the array is not transposed to correct it.
+It also warns when the voxel sizes of a volume differ between axes: every
+grid in `specter` has cubic voxels, so the x size is taken for all three
+and such a file must be resampled first.
 
 ## Reproducibility
 

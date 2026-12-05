@@ -39,7 +39,8 @@ import warnings
 
 import torch
 
-from ..atom._atomic_potentials import kirkland_atomic_potential_3d_fourier
+from ..arrays import rfft_frequency_squared
+from ..atom import kirkland_atomic_potential_3d_fourier
 from ..constants import (
     bohr_radius,
     electron_charge_volt_angstrom,
@@ -318,6 +319,8 @@ References
 #: :data:`INELASTIC_MFP_PROTEIN_A` is derived for (Vulović et al., 2013).
 _PROTEIN_ATOM_FRACTIONS = {1: 0.492, 6: 0.313, 7: 0.094, 8: 0.101}
 _PROTEIN_DENSITY_G_CM3 = 1.35
+# Python floats, not `atom.ATOMIC_MASSES`: that table is float32, and its
+# values would move the derived mean free path in its last bits.
 _ATOMIC_MASS = {1: 1.008, 6: 12.011, 7: 14.007, 8: 15.999}
 
 #: Water geometry for the intramolecular interference terms, Angstrom.
@@ -411,6 +414,8 @@ _K_GRID = torch.linspace(1e-4, 40.0, 400_001, dtype=torch.float64)
 def _cross_section_prefactor(voltage_kv: float) -> float:
     # sigma turns V*A into radians; 2 pi a0 e (47.8776 V*A^2) turns f (A)
     # into the Fourier-space potential (V*A^3), as `PotentialBuilder` does.
+    # Multiplied in this order rather than through `potential_prefactor`,
+    # whose order differs from this one by one unit in the last place.
     c1 = 2.0 * math.pi * bohr_radius() * electron_charge_volt_angstrom()
     return (interaction_parameter(voltage_kv) * c1) ** 2
 
@@ -469,10 +474,9 @@ def aperture_mfp_ice(aperture_mrad: float, voltage_kv: float) -> float:
     .. [1] Kirkland, E. J. (2010). *Advanced computing in electron microscopy*
        (2nd ed.). Springer. https://doi.org/10.1007/978-1-4419-6533-2
     """
-    # Imported here rather than at module level: `specter.ice` imports
-    # `specter.potential` while it initialises, so a module-level import
-    # would be circular.
-    from ..ice._helpers import ndensity_of_amorphous_ice
+    # Read at call time, so this rate follows the one ice density the
+    # icemakers and the bundled library are built at.
+    from ..constants import ndensity_of_amorphous_ice
 
     k_ap = _aperture_k(aperture_mrad, voltage_kv)
     k = _K_GRID
@@ -590,9 +594,7 @@ def aperture_lowpass(
     if k_ap >= 0.5 / pixel_size:
         return v
     ny, nx = v.shape[-2], v.shape[-1]
-    ky = torch.fft.fftfreq(ny, d=pixel_size, device=v.device)
-    kx = torch.fft.rfftfreq(nx, d=pixel_size, device=v.device)
-    mask = (ky[:, None] ** 2 + kx[None, :] ** 2) <= k_ap**2
+    mask = rfft_frequency_squared((ny, nx), pixel_size, v.device) <= k_ap**2
     if out is None:
         out = torch.empty_like(v)
     for z0 in range(0, v.shape[-3], max_slices_per_chunk):
@@ -661,12 +663,7 @@ def aperture_lowpass_isotropic(
     if k_ap >= 0.5 / pixel_size:
         return v
     nz, ny, nx = v.shape[-3], v.shape[-2], v.shape[-1]
-    kz = torch.fft.fftfreq(nz, d=pixel_size, device=v.device)
-    ky = torch.fft.fftfreq(ny, d=pixel_size, device=v.device)
-    kx = torch.fft.rfftfreq(nx, d=pixel_size, device=v.device)
-    mask = (
-        kz[:, None, None] ** 2 + ky[None, :, None] ** 2 + kx[None, None, :] ** 2
-    ) <= k_ap**2
+    mask = rfft_frequency_squared((nz, ny, nx), pixel_size, v.device) <= k_ap**2
     spectrum = torch.fft.rfftn(v, dim=(-3, -2, -1)) * mask
     return torch.fft.irfftn(spectrum, s=(nz, ny, nx), dim=(-3, -2, -1)).to(v.dtype)
 
@@ -824,13 +821,52 @@ def inelastic_absorption_potential(
     >>> round(float(v_ab.mean()), 4)
     0.194
     """
-    v_solvent = absorption_potential(mfp_solvent_A, voltage_kv)
     if mfp_specimen_A is None:
         # No occupancy needed: the field is uniform, so the blur is skipped
         # entirely rather than computed and then ignored.
-        return torch.full_like(v, v_solvent)
-    v_specimen = absorption_potential(mfp_specimen_A, voltage_kv)
+        return torch.full_like(v, absorption_potential(mfp_solvent_A, voltage_kv))
     occupancy = _occupancy_chunked(v, voxel_size, full_potential, max_voxels_per_slab)
+    return absorption_from_occupancy(
+        occupancy, voltage_kv, mfp_solvent_A, mfp_specimen_A
+    )
+
+
+def absorption_from_occupancy(
+    occupancy: torch.Tensor,
+    voltage_kv: float,
+    mfp_solvent_A: float = INELASTIC_MFP_ICE_A,
+    mfp_specimen_A: float | None = None,
+) -> torch.Tensor:
+    """
+    :func:`inelastic_absorption_potential` from an occupancy already in hand.
+
+    For a caller that holds the occupancy field
+    (:func:`~specter.potential.potential_occupancy`) and need not read it off
+    the potential again.
+
+    Parameters
+    ----------
+    occupancy : torch.Tensor
+        Material fraction in [0, 1], shape ``(..., Z, Y, X)``; overwritten
+        with the result when `mfp_specimen_A` is given.
+    voltage_kv : float
+        Accelerating voltage in kV.
+    mfp_solvent_A : float, optional
+        Inelastic mean free path of the embedding medium in Angstrom.
+        Default :data:`INELASTIC_MFP_ICE_A`.
+    mfp_specimen_A : float or None, optional
+        Inelastic mean free path of the specimen material in Angstrom. None
+        makes the field uniform at the solvent's value.
+
+    Returns
+    -------
+    torch.Tensor
+        Absorption potential in volts, same shape as `occupancy`.
+    """
+    v_solvent = absorption_potential(mfp_solvent_A, voltage_kv)
+    if mfp_specimen_A is None:
+        return torch.full_like(occupancy, v_solvent)
+    v_specimen = absorption_potential(mfp_specimen_A, voltage_kv)
     return occupancy.mul_(v_specimen - v_solvent).add_(v_solvent)
 
 

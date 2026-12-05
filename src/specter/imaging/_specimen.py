@@ -11,19 +11,27 @@ it. The building is :mod:`specter.imaging._stages`; this module only orders it.
 from __future__ import annotations
 
 import contextlib
+import math
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import roma
 import torch
 
 from .. import rotations
-from ..aberrations._functions import defocus_midplane_shift
-from ..arrays import compute_nz, pad_volume
+from ..aberrations import defocus_midplane_shift
+from ..arrays import compute_nz, pad_volume, padded_nxy
 from ..cpu_threads import limited_cpu_threads
-from ..crowding import CrowdWithDuplicates
+from ..crowding import (
+    CrowdWithDuplicates,
+    rotation_safe_crop,
+    support_radius,
+    zero_outside_sphere_,
+)
 from ..ice import IceBank, RandomIcemaker, resolve_icemaker
-from ..options import ConvBackend, PotentialMethod, ScatteringFactors
+from ..ice._blend import IceSlabBlender
+from ..options import ConvBackend, PotentialMethod, RotateMode, ScatteringFactors
 from ..pdb import DEFAULT_PDB_CACHE_DIR, PDB
 from ..potential import (
     PotentialBuilder,
@@ -31,11 +39,14 @@ from ..potential import (
     aperture_lowpass,
     apply_dose_damage,
     molecular_mass_from_atoms,
+    potential_occupancy,
     template_occupancy_reference,
 )
+from ..random_seed import derive_seeds
 from ..rotations import VolumeRotator, translate_coordinates
 from ..scattering import surface_slice_sum
-from ..settings import Camera, Crowding, Ice, Optics, Propagation
+from ..scattering._batch import SlabSource
+from ..settings import Crowding, Ice, Optics, Propagation
 from . import _stages as stages
 from ._data import Exposure, Poses, settings_group
 from ._engines import scattering_engine
@@ -44,13 +55,21 @@ from ._waves import ExitWave
 __all__ = ["Specimen", "Structure"]
 
 
-def _seeds(seed: int | None, ids: torch.Tensor, stage: int) -> list[int] | None:
-    """One derived seed per image for `stage`, or None for the global RNG."""
-    if seed is None:
-        return None
-    from ..random_seed import derive_seed
+def _resolve(p: Propagation, surface: bool) -> Propagation:
+    """
+    `p` with its rotation mode settled: the one paired with its scattering
+    model (`Propagation.rotation`), ``"exact"`` when `surface` is False.
+    """
+    return replace(p, rotate_mode=p.rotation(surface=surface))
 
-    return [derive_seed(seed, int(i), stage) for i in ids.tolist()]
+
+#: How far past the template's support sphere its filtered fields are kept,
+#: in Angstrom (:meth:`Specimen._template_fields`). The dose envelope is a
+#: stretched exponential in |k|, so its real-space kernel has power-law tails:
+#: on a sharp-edged cube at 2 A voxels and 40 e-/A^2, cutting at 10 A left
+#: 1.7e-3 of the peak in the image and 20 A left 5.5e-4. Smooth molecules at
+#: finer voxels leave less.
+_FIELD_MARGIN_ANGSTROM = 20.0
 
 
 @dataclass(frozen=True)
@@ -80,6 +99,7 @@ class Structure:
         pdb_cache_dir: str | None = None,
         readd_hydrogens: bool | str = "auto",
         monomer_library_path: str | None = None,
+        model: int | None = 0,
     ) -> Structure:
         """
         Read a model from an accession code or a local file.
@@ -87,6 +107,10 @@ class Structure:
         Shtyrov factors [1]_ are fitted per bonded species, so the model is
         typed from its bond topology only when they are asked for; the other
         parameterizations are per element.
+
+        Of a file that holds several models, such as an NMR ensemble, the
+        first is read; `model` picks another, and None reads them all (see
+        :class:`~specter.pdb.PDB`).
 
         References
         ----------
@@ -102,6 +126,7 @@ class Structure:
             compute_atom_species=scattering_factors == "shtyrov",
             readd_hydrogens=readd_hydrogens,
             monomer_library_path=monomer_library_path,
+            model=model,
         )
         return cls(pdb, scattering_factors)
 
@@ -122,6 +147,7 @@ class Structure:
         rcut: float | None = None,
         use_deposited_bfactors: bool = False,
         periodic: bool = False,
+        coordinates: torch.Tensor | None = None,
         device: torch.device | str = "cpu",
     ) -> Specimen:
         """
@@ -129,6 +155,8 @@ class Structure:
 
         Rendered on `device` and returned there; the analytic renderer is a
         loop of small ops per atom, an order of magnitude faster on a GPU.
+        `coordinates` replaces the model's own, atom for atom (a rotated or
+        shifted copy: elements and species keep their order).
         """
         builder = PotentialBuilder(
             box,
@@ -143,7 +171,8 @@ class Structure:
             periodic=periodic,
         ).to(device)
         with torch.no_grad():
-            V = builder(self.pdb.coordinates.to(device), method=method).clone()
+            xyz = self.pdb.coordinates if coordinates is None else coordinates
+            V = builder(xyz.to(device), method=method).clone()
         return Specimen(V, voxel_size, molecular_mass=self.molecular_mass)
 
 
@@ -211,6 +240,21 @@ class Specimen:
     absorbs: bool = True
     atoms: Atoms | None = field(default=None, repr=False)
 
+    #: Filter the dose envelope and the occupancy once on the template and
+    #: pose the results with each image (:meth:`_posed_fields`), rather than
+    #: filtering every image's padded canvas. A class switch, not a field:
+    #: it changes only how the same volumes are computed, and False keeps the
+    #: per-image path for comparison.
+    pose_template_fields: ClassVar[bool] = True
+
+    #: Under multislice, build each segment of the volume just before the
+    #: beam reaches it and free it after (:meth:`_slabs`), so the posed
+    #: specimen, its absorption field, its free fraction and the padded ice
+    #: are never held over the full depth. The exit wave is the whole-volume
+    #: path's, bit for bit. A class switch for the same reason as
+    #: `pose_template_fields`; False keeps the whole-volume path.
+    stream_multislice: ClassVar[bool] = True
+
     @classmethod
     def from_atoms(
         cls,
@@ -260,7 +304,7 @@ class Specimen:
 
     def pad_nxy(self, pad_fft: bool) -> int:
         """Lateral size of the propagation box, with an ``nxy // 2`` FFT margin."""
-        return self.nxy + (self.nxy // 2) * 2 if pad_fft else self.nxy
+        return padded_nxy(self.nxy, pad_fft)
 
     def crowd(
         self,
@@ -348,7 +392,9 @@ class Specimen:
         **settings: Any,
     ) -> list[str]:
         """What :meth:`scatter` will do to each image, in order."""
-        p = settings_group(Propagation, propagation, settings)
+        p = _resolve(
+            settings_group(Propagation, propagation, settings), not self.dressing()
+        )
         nz, nxy, pad = self.nz, self.nxy, self.pad_nxy(p.pads(False))
         if p.rotate_mode == "surface":
             steps = [
@@ -368,13 +414,15 @@ class Specimen:
         if p.absorption_model == "inelastic_mfp":
             steps.append("absorb: mean-free-path field read off the dry specimen")
         if self.damaged:
-            steps.append("damage: dose envelope on the specimen, occupancy read first")
+            steps.append("damage: dose envelope on the specimen and its occupancy")
         if self.icemaker is not None:
             assert self.ice is not None
             steps.append(f"solvate: {self.ice.model} ice, {nz * self.voxel_size:.0f} A")
+        k = p.slice_voxels(self.voxel_size)
         steps.append(
             f"scatter: {p.scattering_model} at {voltage:g} kV, "
             f"oversample {p.oversample}, alpha {p.alpha}"
+            + (f", {k}-voxel slices" if k > 1 else "")
         )
         return steps
 
@@ -392,9 +440,11 @@ class Specimen:
         """
         The volumes :meth:`scatter` would propagate, ``(n, Z, Y, X)``.
 
-        Takes :meth:`scatter`'s arguments and draws the same specimens.
+        Takes :meth:`scatter`'s arguments and draws the same specimens. An
+        unset ``rotate_mode`` is ``"exact"`` for every model, since the posed
+        volume is what this returns.
         """
-        p = settings_group(Propagation, propagation, settings)
+        p = _resolve(settings_group(Propagation, propagation, settings), False)
         return self._volume(poses, voltage, exposure, seed, objective_aperture, p)[0]
 
     def scatter(
@@ -428,7 +478,18 @@ class Specimen:
         propagation : Propagation, optional
             How the exit wave is computed, or its fields as keywords
             (``scattering_model``, ``alpha``, ``absorption_model``,
-            ``oversample``, ``pad_fft``, ...).
+            ``oversample``, ``pad_fft``, ...). An unset ``rotate_mode`` is
+            paired with ``scattering_model`` (`Propagation.rotation`):
+            ``"surface"`` for the single-scatter models, which sample the
+            template's transform on the posed surface, and ``"exact"`` for
+            multislice and kinematic, which turn the template through its
+            transform; ``"exact"`` too for a dressed specimen
+            (:meth:`dressing`), which the surface cannot carry. Neither
+            interpolates.
+        **settings
+            `Propagation`'s fields as keywords, from which the group is built
+            when `propagation` is not given; passing both raises
+            ``TypeError``.
 
         Returns
         -------
@@ -436,7 +497,10 @@ class Specimen:
             On the propagation grid, ``oversample`` times finer than the
             pixels, or on the pixel grid for the models that never leave it.
         """
-        p = settings_group(Propagation, propagation, settings)
+        p = _resolve(
+            settings_group(Propagation, propagation, settings),
+            not self.dressing(objective_aperture),
+        )
         device = self.potential.device
         uniform = 0.0
         if p.absorption_model == "inelastic_mfp" and p.inelastic_mfp_specimen is None:
@@ -459,6 +523,7 @@ class Specimen:
             p.alpha,
             uniform,
             str(device),
+            p.slice_voxels(self.voxel_size),
         )
         if p.rotate_mode == "surface":
             self._check_surface(objective_aperture)
@@ -475,11 +540,20 @@ class Specimen:
             wave = scattering.from_slice_sum(spectrum, self.nz)
             del spectrum
         else:
-            V, v_ab = self._volume(
+            streamed = self._slabs(
                 poses, voltage, exposure, seed, objective_aperture, p
             )
-            wave = scattering(V, absorption_potential=v_ab)
-            del V, v_ab
+            if streamed is not None:
+                slab, cap = streamed
+                with cap():
+                    wave = scattering.multislice_stream(slab, self.nz, pad_nxy)
+                del slab
+            else:
+                V, v_ab = self._volume(
+                    poses, voltage, exposure, seed, objective_aperture, p
+                )
+                wave = scattering(V, absorption_potential=v_ab)
+                del V, v_ab
         linear = p.scattering_model == "ctf"
         has_depth = p.scattering_model not in ("projection", "ctf")
         return ExitWave(
@@ -499,8 +573,26 @@ class Specimen:
             solvent_filtered=self._filters_solvent,
         )
 
-    def _check_surface(self, objective_aperture: float | None) -> None:
-        """Refuse what ``rotate_mode="surface"`` cannot do: it never forms the posed volume."""
+    def dressing(self, objective_aperture: float | None = None) -> list[str]:
+        """
+        What acts on the posed volume, so that it must be formed.
+
+        Crowding, ice, damage, per-image atom rendering and an objective
+        aperture each act on the specimen in the beam frame, which
+        ``rotate_mode="surface"`` never forms: it samples the bare template's
+        transform on the posed surface. An empty list means the surface can
+        be sampled.
+
+        Parameters
+        ----------
+        objective_aperture : float, optional
+            The aperture :meth:`scatter` is given, if any.
+
+        Returns
+        -------
+        list of str
+            The names of what is present, for messages.
+        """
         dressed = {
             "crowding": self.crowding is not None,
             "ice": self.icemaker is not None,
@@ -508,12 +600,16 @@ class Specimen:
             "per-image atom rendering": self.atoms is not None,
             "an objective aperture": objective_aperture is not None,
         }
-        present = [name for name, on in dressed.items() if on]
+        return [name for name, on in dressed.items() if on]
+
+    def _check_surface(self, objective_aperture: float | None) -> None:
+        """Refuse what ``rotate_mode="surface"`` cannot do: it never forms the posed volume."""
+        present = self.dressing(objective_aperture)
         if present:
             raise ValueError(
                 "rotate_mode='surface' samples the bare template's transform and "
                 f"cannot apply {', '.join(present)}, which act on the posed volume; "
-                "use rotate_mode='real'"
+                "use rotate_mode='exact', or leave it unset"
             )
 
     def _volume(
@@ -529,16 +625,11 @@ class Specimen:
         Each image's specimen, ``(n, Z, Y, X)``, and its absorption field.
 
         The order is the one physics fixes: the absorption field and the
-        occupancy are read off the dry specimen, the dose envelope acts
-        before the ice is added so the solvent keeps its structure, and the
-        aperture filters what will be propagated.
+        occupancy are read off the dry specimen, the dose envelope acts on
+        both before the ice is added so the solvent keeps its structure, and
+        the aperture filters what will be propagated.
         """
-        if objective_aperture is not None and p.absorption_model != "inelastic_mfp":
-            raise ValueError(
-                "objective_aperture requires absorption_model='inelastic_mfp': "
-                "under 'alpha' the fitted amplitude contrast already stands in "
-                "for aperture loss"
-            )
+        stages.check_objective_aperture(p, objective_aperture)
         if (self.damaged or self._filters_solvent) and exposure is None:
             raise ValueError("damage() and Ice(motion_variance=...) need an exposure")
         if p.rotate_mode == "surface":
@@ -551,7 +642,7 @@ class Specimen:
         thickness = None if self.ice is None else self.ice.thickness
         nz_t, ny_t, nx_t = template.shape
         rotator = VolumeRotator(
-            nz_t, ny_t, nx_t, origin="relion", mode=p.rotate_mode
+            nz_t, ny_t, nx_t, origin="relion", mode=cast(RotateMode, p.rotate_mode)
         ).to(device)
         crowd = self._build_crowd(p.pads(False))
         if not self.absorbs:
@@ -589,50 +680,62 @@ class Specimen:
             else contextlib.nullcontext()
         )
         with cap:
-            if self.atoms is None:
-                R = roma.unitquat_to_rotmat(poses.quaternions.to(device))
-                T = rotations.translations_angstrom_to_torch(
-                    poses.shifts.to(device), nxy, self.voxel_size
-                )
-                V = rotator(template, rotations.build_affine_matrix(R, T))
-            else:
-                V = self._render_atoms(poses, device)
-            V = pad_volume(V, nxy, nz, thickness, p.pads(False), xy_pad_mode="constant")
-
-            if crowd is not None:
-                stages.crowd_into(
-                    V, crowd, _seeds(seed, poses.ids, stages.SEED_STAGE_CROWD)
-                )
-
-            v_ab = None
-            if rates is not None and rates.inelastic_specimen is not None:
-                with torch.no_grad():
-                    v_ab = stages.mfp_absorption_field(
-                        V,
-                        self.voxel_size,
-                        rates,
-                        has_solvent=self.icemaker is not None,
-                        full_potential=full(),
-                    )
-
-            free = None
-            if self.damaged:
+            if self._can_pose_fields(p, seed, exposure, doses):
                 assert exposure is not None and doses is not None
-                pre = exposure.pre_exposure
-                with torch.no_grad():
-                    if self.icemaker is not None:
-                        free = stages.free_fraction(V, self.voxel_size, full())
-                    V = apply_dose_damage(
-                        V,
-                        self.voxel_size,
-                        doses.to(device),
-                        pre_exposure=0.0 if pre is None else pre.to(device),
-                        weighted=exposure.weighted,
-                        voltage=voltage,
-                        n_frames=exposure.n_frames,
-                        frame_weights=exposure.weights,
-                        frame_weights_max_frequency=exposure.weights_max_frequency,
+                V, v_ab, free = self._posed_fields(
+                    poses, p, rotator, rates, exposure, doses, voltage, full(), seed
+                )
+            else:
+                if self.atoms is None:
+                    R = roma.unitquat_to_rotmat(poses.quaternions.to(device))
+                    T = rotations.translations_angstrom_to_torch(
+                        poses.shifts.to(device), nxy, self.voxel_size
                     )
+                    V = rotator(template, rotations.build_affine_matrix(R, T))
+                else:
+                    V = self._render_atoms(poses, device)
+                V = pad_volume(
+                    V, nxy, nz, thickness, p.pads(False), xy_pad_mode="constant"
+                )
+
+                if crowd is not None:
+                    stages.crowd_into(
+                        V, crowd, derive_seeds(seed, poses.ids, stages.SEED_STAGE_CROWD)
+                    )
+
+                v_ab = None
+                if rates is not None and rates.inelastic_specimen is not None:
+                    with torch.no_grad():
+                        v_ab = stages.mfp_absorption_field(
+                            V,
+                            self.voxel_size,
+                            rates,
+                            has_solvent=self.icemaker is not None,
+                            full_potential=full(),
+                        )
+
+                free = None
+                if self.damaged:
+                    assert exposure is not None and doses is not None
+                    pre = exposure.pre_exposure
+                    with torch.no_grad():
+                        if self.icemaker is not None:
+                            free = stages.free_fraction(V, self.voxel_size, full())
+                        envelope: dict[str, Any] = dict(
+                            weighted=exposure.weighted,
+                            voltage=voltage,
+                            n_frames=exposure.n_frames,
+                            frame_weights=exposure.weights,
+                            frame_weights_max_frequency=exposure.weights_max_frequency,
+                        )
+                        pre_t = 0.0 if pre is None else pre.to(device)
+                        V = apply_dose_damage(
+                            V, self.voxel_size, doses.to(device), pre_t, **envelope
+                        )
+                        if free is not None:
+                            stages.damaged_free_fraction(
+                                free, self.voxel_size, doses, pre_t, **envelope
+                            )
 
             if self.icemaker is not None:
                 assert self.ice is not None
@@ -646,7 +749,7 @@ class Specimen:
                         full=full(),
                         relax_steps=self.ice.relax_steps,
                         free=free,
-                        seeds=_seeds(seed, poses.ids, stages.SEED_STAGE_ICE),
+                        seeds=derive_seeds(seed, poses.ids, stages.SEED_STAGE_ICE),
                         exposure_filter=exposure_filter,
                     )
                 del free
@@ -657,6 +760,594 @@ class Specimen:
                         V, self.voxel_size, objective_aperture, voltage
                     )
         return V, v_ab
+
+    def _slabs(
+        self,
+        poses: Poses,
+        voltage: float,
+        exposure: Exposure | None,
+        seed: int | None,
+        objective_aperture: float | None,
+        p: Propagation,
+    ) -> tuple[SlabSource, Callable[[], contextlib.AbstractContextManager[Any]]] | None:
+        """
+        The volume :meth:`_volume` builds, as a source of z-slabs, or None.
+
+        For :meth:`Scattering.multislice_stream
+        <specter.scattering.Scattering.multislice_stream>`: each slab is
+        built from what the full depth needs only once (the posed template's
+        fields in the template's own box, each image's crowd placements and
+        its ice canvas), so the padded volume, its absorption field and its
+        free fraction exist one slab at a time. Two of :meth:`_volume`'s
+        paths are built this way: :meth:`_posed_fields` and its ice, and a
+        bare specimen (nothing but the posed template, as a reconstruction
+        scatters it, with gradients). Every voxel is computed by the same
+        operations as there, so the exit wave is the same bit for bit. The
+        per-image filters of the other paths (the dose envelope, the
+        occupancy blur, an objective aperture) act across the full depth,
+        and those paths return None.
+
+        Returns
+        -------
+        tuple or None
+            ``slab(start, end) -> (V, V_absorption or None)``, and a factory
+            of the CPU thread cap the propagation runs under, since the slabs'
+            crowd stamping happens inside it.
+        """
+        if not self.stream_multislice or p.scattering_model != "multislice":
+            return None
+        if p.rotate_mode == "surface":
+            return None
+        stages.check_objective_aperture(p, objective_aperture)
+        if (self.damaged or self._filters_solvent) and exposure is None:
+            raise ValueError("damage() and Ice(motion_variance=...) need an exposure")
+        if self.absorbs and objective_aperture is not None:
+            return None
+        rates = (
+            stages.resolve_removal_mfps(p, Optics(), voltage) if self.absorbs else None
+        )
+        n = len(poses)
+        doses = None if exposure is None else exposure.doses(n)
+        template, device = self.potential, self.potential.device
+        nz_t, ny_t, nx_t = template.shape
+        rotator = VolumeRotator(
+            nz_t, ny_t, nx_t, origin="relion", mode=cast(RotateMode, p.rotate_mode)
+        ).to(device)
+        pads = p.pads(False)
+        if self._can_pose_fields(p, seed, exposure, doses):
+            assert exposure is not None and doses is not None
+            small_ops = self.crowding is not None or self.icemaker is not None
+            cap = (
+                limited_cpu_threads
+                if template.is_cuda and small_ops
+                else contextlib.nullcontext
+            )
+            with cap():
+                slab = self._posed_slabs(
+                    poses, p, rotator, rates, exposure, doses, voltage, seed
+                )
+            return slab, cap
+        no_field = rates is None or rates.inelastic_specimen is None
+        if self.damaged or not no_field:
+            return None
+        if self.icemaker is not None and p.ews_curvature_sign != "negative":
+            # The blend runs upwards from z = 0 (`_blended_slabs`), and a
+            # positive sign asks for the top slab first.
+            return None
+        if self.atoms is None:
+            R = roma.unitquat_to_rotmat(poses.quaternions.to(device))
+            T = rotations.translations_angstrom_to_torch(
+                poses.shifts.to(device), self.nxy, self.voxel_size
+            )
+            X = rotator(template, rotations.build_affine_matrix(R, T))
+        else:
+            X = self._render_atoms(poses, device)
+        if self.crowding is None and self.icemaker is None:
+
+            def bare_slab(start: int, end: int) -> tuple[torch.Tensor, None]:
+                return self._padded_rows(X, start, end, pads), None
+
+            return bare_slab, contextlib.nullcontext
+        if self.nz <= nz_t:
+            # A box-deep column holds nothing the template's own box does not,
+            # and building it a chunk at a time costs a few percent (shipped
+            # 256 px particle: 0.099 against 0.095 s, same memory); a deeper
+            # one is where the full-depth canvas is (512 px in 1250 A of ice:
+            # 13.0 against 7.1 GiB, 1.7% more time).
+            return None
+        cap = limited_cpu_threads if template.is_cuda else contextlib.nullcontext
+        with cap(), torch.no_grad():
+            slab = self._blended_slabs(X, poses, p, exposure, doses, seed)
+        return slab, cap
+
+    def _blended_slabs(
+        self,
+        X: torch.Tensor,
+        poses: Poses,
+        p: Propagation,
+        exposure: Exposure | None,
+        doses: torch.Tensor | None,
+        seed: int | None,
+    ) -> SlabSource:
+        """
+        :meth:`_volume`'s undamaged path (the posed template, its neighbours
+        and its ice), a slab at a time, upwards from ``z = 0``.
+
+        The whole-volume blend (:func:`stages.solvate
+        <specter.imaging._stages.solvate>`) weights each 64-slice chunk of
+        ice by an occupancy blurred over a halo of the chunks beside it,
+        reading the rows below from the volume it has already iced and
+        subtracting the ice it added there (`IceSlabBlender`'s tail). Each
+        image's blender is handed here a window of exactly those rows: the
+        iced rows it would read below the chunk, kept from the chunk before,
+        and the chunk and the halo above it built afresh. Every operand is
+        then the whole-volume blend's, so the slabs make up its volume bit
+        for bit. The calls must come in ascending order.
+        """
+        n, nz, nxy = len(poses), self.nz, self.nxy
+        pads = p.pads(False)
+        device = self.potential.device
+        crowd = self._build_crowd(pads)
+        placed = (
+            []
+            if crowd is None
+            else stages.crowd_placements(
+                crowd, derive_seeds(seed, poses.ids, stages.SEED_STAGE_CROWD), n
+            )
+        )
+        full = torch.full(
+            (1, 1, 1, 1),
+            template_occupancy_reference(
+                self.potential, self.voxel_size, self.molecular_mass
+            ),
+            device=device,
+        )
+        ices: list[torch.Tensor] = []
+        blenders: list[IceSlabBlender] = []
+        if self.icemaker is not None:
+            assert self.ice is not None
+            ices = stages.draw_exposed_ice(
+                self.icemaker,
+                pixel_size=self.voxel_size,
+                nxy=nxy,
+                nz=nz,
+                relax_steps=self.ice.relax_steps,
+                seeds=derive_seeds(seed, poses.ids, stages.SEED_STAGE_ICE),
+                n=n,
+                device=device,
+                exposure_filter=self._solvent_exposure_filter(exposure, doses),
+            )
+            blenders = [
+                IceSlabBlender(self.voxel_size, full_potential=full) for _ in range(n)
+            ]
+        chunk = stages.solvate_chunk_slices(self.pad_nxy(pads))
+        halo = blenders[0].halo if blenders else 0
+        ridx = stages.reflect_index(nxy, nxy // 2, device) if pads else None
+
+        def pristine(lo: int, hi: int) -> torch.Tensor:
+            out = self._padded_rows(X, lo, hi, pads)
+            if crowd is not None:
+                for i in range(n):
+                    crowd.stamp_rows(out[i], lo, placed[i])
+            return out
+
+        made = 0  # slices built so far
+        below = X.new_zeros(n, 0, *([self.pad_nxy(pads)] * 2))  # iced rows under `made`
+        ready: list[torch.Tensor] = []  # built, not yet handed out
+
+        def build_chunk() -> None:
+            nonlocal made, below
+            a, b = made, min(made + chunk, nz)
+            if not blenders:
+                ready.append(pristine(a, b))
+                made = b
+                return
+            lo, hi = max(0, a - halo), min(nz, b + halo)
+            window = pristine(a, hi)
+            if a > lo:
+                window = torch.cat([below[:, below.shape[1] - (a - lo) :], window], 1)
+            for i, (ice, blender) in enumerate(zip(ices, blenders)):
+                slab = ice[:, a:b]
+                if ridx is not None:
+                    slab = slab.index_select(-2, ridx).index_select(-1, ridx)
+                else:
+                    slab = slab.clone()
+                blender.add(window[i : i + 1], slab, a - lo, b - lo)
+            iced = window[:, a - lo : b - lo]
+            if halo <= b - a:
+                below = iced[:, (b - a) - halo :]
+            else:
+                below = torch.cat([below, iced], 1)[:, -halo:]
+            ready.append(iced)
+            made = b
+
+        handed = 0
+
+        def slab(start: int, end: int) -> tuple[torch.Tensor, None]:
+            nonlocal handed
+            if start != handed:
+                raise RuntimeError("the blended slabs must be read in ascending order")
+            with torch.no_grad():
+                while made < end:
+                    build_chunk()
+                rows = ready[0] if len(ready) == 1 else torch.cat(ready, 1)
+                first = made - rows.shape[1]
+                out = rows[:, start - first : end - first]
+                ready[:] = [rows[:, end - first :]] if made > end else []
+            handed = end
+            return out, None
+
+        return slab
+
+    def _padded_rows(
+        self, X: torch.Tensor, start: int, end: int, pad_fft: bool
+    ) -> torch.Tensor:
+        """
+        Slices ``start`` to ``end`` of :func:`~specter.arrays.pad_volume`'s
+        canvas for the posed box `X`, ``(B, end - start, Y, X)``.
+
+        The same zeros and copies `pad_volume` makes, through ``F.pad`` so
+        that gradients reach `X`.
+        """
+        thickness = None if self.ice is None else self.ice.thickness
+        front = (self.nz - self.nxy) // 2 if thickness is not None else 0
+        off = self.nxy // 2 if pad_fft else 0
+        lo, hi = max(start, front), min(end, front + X.shape[1])
+        if lo >= hi:
+            size = self.pad_nxy(pad_fft)
+            return X.new_zeros(X.shape[0], end - start, size, size)
+        return torch.nn.functional.pad(
+            X[:, lo - front : hi - front],
+            (off, off, off, off, lo - start, end - hi),
+        )
+
+    def _posed_slabs(
+        self,
+        poses: Poses,
+        p: Propagation,
+        rotator: VolumeRotator,
+        rates: stages.RemovalMFPs | None,
+        exposure: Exposure,
+        doses: torch.Tensor,
+        voltage: float,
+        seed: int | None,
+    ) -> SlabSource:
+        """
+        :meth:`_posed_fields` followed by the ice, a slab at a time.
+
+        The template's fields are posed in the template's box and each
+        image's crowd placements drawn, field by field in
+        :meth:`_posed_fields`'s order and from the same seeds; each image's
+        ice is drawn and exposure-filtered whole (:func:`stages.draw_exposed_ice
+        <specter.imaging._stages.draw_exposed_ice>`). A slab then pads its
+        rows of each posed field, stamps the copies' rows into them
+        (:meth:`CrowdWithDuplicates.stamp_rows
+        <specter.crowding.CrowdWithDuplicates.stamp_rows>`) and blends in its
+        rows of ice, all elementwise from there.
+        """
+        device = self.potential.device
+        pre = exposure.pre_exposure
+        pre_f = 0.0 if pre is None else float(torch.as_tensor(pre).reshape(-1)[0])
+        absorbs = rates is not None and rates.inelastic_specimen is not None
+        full = template_occupancy_reference(
+            self.potential, self.voxel_size, self.molecular_mass
+        )
+        damaged, occupancy, damaged_occupancy = self._template_fields(
+            exposure,
+            float(doses[0]),
+            pre_f,
+            voltage,
+            float(torch.full((1,), full).reshape(-1)[0]),
+            need_occupancy=absorbs,
+            need_free=self.icemaker is not None,
+        )
+        R = roma.unitquat_to_rotmat(poses.quaternions.to(device))
+        T = rotations.translations_angstrom_to_torch(
+            poses.shifts.to(device), self.nxy, self.voxel_size
+        )
+        affine = rotations.build_affine_matrix(R, T)
+        pads = p.pads(False)
+        n = len(poses)
+        crowd_seeds = (
+            None
+            if self.crowding is None
+            else derive_seeds(seed, poses.ids, stages.SEED_STAGE_CROWD)
+        )
+        Posed = tuple[torch.Tensor, CrowdWithDuplicates | None, list[Any]]
+
+        def pose(crop: torch.Tensor) -> Posed:
+            field = self._uncropped(crop)
+            X = rotator(field, affine)
+            del field
+            crowd = self._build_crowd(pads, template=crop)
+            placed = (
+                [] if crowd is None else stages.crowd_placements(crowd, crowd_seeds, n)
+            )
+            return X, crowd, placed
+
+        with torch.no_grad():
+            occ = None if not absorbs else pose(cast(torch.Tensor, occupancy))
+            fre = None if damaged_occupancy is None else pose(damaged_occupancy)
+            dam = pose(damaged)
+            ices = None
+            if self.icemaker is not None:
+                assert self.ice is not None
+                ices = stages.draw_exposed_ice(
+                    self.icemaker,
+                    pixel_size=self.voxel_size,
+                    nxy=self.nxy,
+                    nz=self.nz,
+                    relax_steps=self.ice.relax_steps,
+                    seeds=derive_seeds(seed, poses.ids, stages.SEED_STAGE_ICE),
+                    n=n,
+                    device=device,
+                    exposure_filter=self._solvent_exposure_filter(exposure, doses),
+                )
+
+        def build(posed: Posed, start: int, end: int) -> torch.Tensor:
+            X, crowd, placed = posed
+            out = self._padded_rows(X, start, end, pads)
+            if crowd is not None:
+                for i in range(len(out)):
+                    crowd.stamp_rows(out[i], start, placed[i])
+            return out
+
+        def slab(start: int, end: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+            with torch.no_grad():
+                v_ab = None
+                if occ is not None:
+                    assert rates is not None
+                    v_ab = stages.mfp_absorption_from_occupancy(
+                        build(occ, start, end).clamp_(0.0, 1.0),
+                        rates,
+                        has_solvent=self.icemaker is not None,
+                    )
+                free = None
+                if fre is not None:
+                    free = (
+                        build(fre, start, end)
+                        .neg_()
+                        .add_(1.0)
+                        .clamp_(0.0, 1.0)
+                        .to(torch.float16)
+                    )
+                V = build(dam, start, end)
+                if ices is not None:
+                    assert free is not None
+                    stages.solvate_slab(
+                        V,
+                        ices,
+                        start,
+                        pixel_size=self.voxel_size,
+                        nxy=self.nxy,
+                        pad=self.nxy // 2 if pads else 0,
+                        free=free,
+                    )
+                del free
+            return V, v_ab
+
+        return slab
+
+    def _can_pose_fields(
+        self,
+        p: Propagation,
+        seed: int | None,
+        exposure: Exposure | None,
+        doses: torch.Tensor | None,
+    ) -> bool:
+        """
+        Whether :meth:`_posed_fields` gives what the per-image filters give.
+
+        It needs a damaged specimen rendered from a template and dressed with
+        ice or neighbours (the case it speeds up: otherwise the posed volume
+        is the template's own box and filtering it costs what filtering the
+        template does), the exact rotation, which commutes with the isotropic
+        filters it moves onto the template, one dose and pre-exposure for
+        every image, so the template is filtered once, and a seed when there
+        are neighbours, so that each field's copies are drawn at the same
+        places.
+        """
+        if not self.pose_template_fields or not self.damaged:
+            return False
+        if self.icemaker is None and self.crowding is None:
+            return False
+        if self.atoms is not None or p.rotate_mode != "exact":
+            return False
+        if self.crowding is not None and seed is None:
+            return False
+        if exposure is None or doses is None or len(doses) == 0:
+            return False
+        if not bool((doses == doses[0]).all()):
+            return False
+        pre = exposure.pre_exposure
+        if pre is not None:
+            pre_t = torch.as_tensor(pre).reshape(-1)
+            if not bool((pre_t == pre_t[0]).all()):
+                return False
+        return True
+
+    def _template_fields(
+        self,
+        exposure: Exposure,
+        dose: float,
+        pre: float,
+        voltage: float,
+        full: float,
+        need_occupancy: bool,
+        need_free: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """
+        The damaged potential, occupancy and damaged occupancy of the template.
+
+        The occupancy is left unclamped, so the fields of a molecule and its
+        neighbours sum to the field of their sum before the one clamp each
+        image takes. The damaged occupancy is clamped before it is filtered,
+        as :func:`~specter.imaging._stages.damaged_free_fraction` clamps
+        before it filters; summing those differs from the per-image result
+        only where two molecules' clamped interiors overlap. Each field is
+        cut to the template's support sphere widened by
+        `_FIELD_MARGIN_ANGSTROM`, since the dose envelope's transform spreads
+        a trace of every field over the whole box and the crowd's crop
+        (:func:`~specter.crowding.rotation_safe_crop`) would then have nothing
+        to cut. Cached on the specimen for the run.
+        """
+        weights = exposure.weights
+        key = (
+            dose,
+            pre,
+            voltage,
+            full,
+            exposure.weighted,
+            exposure.n_frames,
+            None if weights is None else weights.data_ptr(),
+            exposure.weights_max_frequency,
+            self.potential.data_ptr(),
+            need_occupancy,
+            need_free,
+        )
+        cached = self.__dict__.get("_template_fields_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        envelope: dict[str, Any] = dict(
+            weighted=exposure.weighted,
+            voltage=voltage,
+            n_frames=exposure.n_frames,
+            frame_weights=weights,
+            frame_weights_max_frequency=exposure.weights_max_frequency,
+        )
+        template = self.potential
+        radius = support_radius(template)
+        margin = math.ceil(_FIELD_MARGIN_ANGSTROM / self.voxel_size)
+        with torch.no_grad():
+            damaged = apply_dose_damage(
+                template.clone(), self.voxel_size, dose, pre, **envelope
+            )
+            occupancy = damaged_occupancy = None
+            if need_occupancy or need_free:
+                occupancy = potential_occupancy(
+                    template, self.voxel_size, full_potential=full, clamp=False
+                )
+            if need_free:
+                assert occupancy is not None
+                damaged_occupancy = apply_dose_damage(
+                    occupancy.clamp(0.0, 1.0), self.voxel_size, dose, pre, **envelope
+                )
+            if not need_occupancy:
+                occupancy = None
+            if radius >= 0:
+                for f in (damaged, occupancy, damaged_occupancy):
+                    if f is not None:
+                        zero_outside_sphere_(f, radius + margin)
+        # Held cropped to that sphere: at an 800-voxel box the three whole
+        # fields are 6 GB beside canvases that already fill the device.
+        fields = tuple(
+            None if f is None else rotation_safe_crop(f).contiguous()
+            for f in (damaged, occupancy, damaged_occupancy)
+        )
+        del damaged, occupancy, damaged_occupancy
+        object.__setattr__(self, "_template_fields_cache", (key, fields))
+        return fields  # type: ignore[return-value]
+
+    def _uncropped(self, crop: torch.Tensor) -> torch.Tensor:
+        """A centred crop of the template's box, back in a zeroed box of its shape."""
+        shape = self.potential.shape
+        out = crop.new_zeros(shape)
+        starts = [(n - c) // 2 for n, c in zip(shape, crop.shape)]
+        out[
+            starts[0] : starts[0] + crop.shape[0],
+            starts[1] : starts[1] + crop.shape[1],
+            starts[2] : starts[2] + crop.shape[2],
+        ] = crop
+        return out
+
+    def _posed_fields(
+        self,
+        poses: Poses,
+        p: Propagation,
+        rotator: VolumeRotator,
+        rates: stages.RemovalMFPs | None,
+        exposure: Exposure,
+        doses: torch.Tensor,
+        voltage: float,
+        full: torch.Tensor,
+        seed: int | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """
+        The damaged volume, absorption field and damaged free fraction of
+        each image, from the template's fields posed with it.
+
+        What the per-image path filters on every image's padded canvas (the
+        dose envelope and the occupancy blur, each over the full ice depth)
+        is filtered once on the template by :meth:`_template_fields`. Each
+        field is then rotated to the image's pose and its neighbours are
+        stamped from the same field, drawn from the same seed and hence at the
+        same places. Both filters are isotropic and linear, so they commute
+        with the rotation and with the sum over copies, up to the
+        interpolation of the stamped copies and the overlaps noted in
+        :meth:`_template_fields`.
+        """
+        pre = exposure.pre_exposure
+        pre_f = 0.0 if pre is None else float(torch.as_tensor(pre).reshape(-1)[0])
+        absorbs = rates is not None and rates.inelastic_specimen is not None
+        damaged, occupancy, damaged_occupancy = self._template_fields(
+            exposure,
+            float(doses[0]),
+            pre_f,
+            voltage,
+            float(full.reshape(-1)[0]),
+            need_occupancy=absorbs,
+            need_free=self.icemaker is not None,
+        )
+        device = self.potential.device
+        R = roma.unitquat_to_rotmat(poses.quaternions.to(device))
+        T = rotations.translations_angstrom_to_torch(
+            poses.shifts.to(device), self.nxy, self.voxel_size
+        )
+        affine = rotations.build_affine_matrix(R, T)
+        thickness = None if self.ice is None else self.ice.thickness
+        crowd_seeds = (
+            None
+            if self.crowding is None
+            else derive_seeds(seed, poses.ids, stages.SEED_STAGE_CROWD)
+        )
+
+        def posed(crop: torch.Tensor) -> torch.Tensor:
+            # The rotator was built for the template's shape, so the image's
+            # own copy is turned in the whole box; the box is freed before the
+            # neighbours are stamped from the crop, which the crowd would cut
+            # anyway (an 800-voxel box is 2 GB at that peak).
+            field = self._uncropped(crop)
+            X = rotator(field, affine)
+            del field
+            X = pad_volume(
+                X, self.nxy, self.nz, thickness, p.pads(False), xy_pad_mode="constant"
+            )
+            crowd = self._build_crowd(p.pads(False), template=crop)
+            if crowd is not None:
+                stages.crowd_into(X, crowd, crowd_seeds)
+            del crowd
+            return X
+
+        with torch.no_grad():
+            v_ab = None
+            if absorbs:
+                assert occupancy is not None and rates is not None
+                v_ab = stages.mfp_absorption_from_occupancy(
+                    posed(occupancy).clamp_(0.0, 1.0),
+                    rates,
+                    has_solvent=self.icemaker is not None,
+                )
+            free = None
+            if damaged_occupancy is not None:
+                free = (
+                    posed(damaged_occupancy)
+                    .neg_()
+                    .add_(1.0)
+                    .clamp_(0.0, 1.0)
+                    .to(torch.float16)
+                )
+        V = posed(damaged)
+        return V, v_ab, free
 
     def _render_atoms(self, poses: Poses, device: torch.device) -> torch.Tensor:
         """
@@ -684,12 +1375,14 @@ class Specimen:
             and self.ice.motion_variance is not None
         )
 
-    def _build_crowd(self, pad_fft: bool) -> CrowdWithDuplicates | None:
+    def _build_crowd(
+        self, pad_fft: bool, template: torch.Tensor | None = None
+    ) -> CrowdWithDuplicates | None:
         c = self.crowding
         if c is None:
             return None
         return CrowdWithDuplicates(
-            self.potential,
+            self.potential if template is None else template,
             self.voxel_size,
             cast(float, c.min_distance),
             nxy_out=self.pad_nxy(pad_fft),
@@ -699,7 +1392,14 @@ class Specimen:
                 if c.max_distance_z is not None
                 else self.potential.shape[0] * self.voxel_size
             ),
-            max_distance_xy=c.max_distance_xy,
+            # Stated rather than left to the crowd's default, which reads the
+            # template's size: :meth:`_posed_fields` hands it a cropped field.
+            max_distance_xy=(
+                c.max_distance_xy
+                if c.max_distance_xy is not None
+                else self.potential.shape[0] * self.voxel_size
+                + cast(float, c.min_distance)
+            ),
             method=c.method,
             n_points=c.n_points if c.n_points is not None else torch.inf,
             seed=c.seed,
@@ -710,6 +1410,7 @@ class Specimen:
             sigma_frac=c.sigma_frac,
             peak_amplitude=c.peak_amplitude,
             baseline=c.baseline,
+            orientations=c.orientations,
         ).to(self.potential.device)
 
     def _solvent_exposure_filter(
@@ -724,10 +1425,5 @@ class Specimen:
                 "exposure filter acts on a whole batch's ice canvas at once"
             )
         return stages.solvent_exposure_filter(
-            self.ice,
-            Camera(n_frames=exposure.n_frames),
-            self.voxel_size,
-            float(doses[0]),
-            exposure.weights,
-            exposure.weights_max_frequency,
+            self.ice, exposure, self.voxel_size, float(doses[0])
         )

@@ -261,6 +261,24 @@ def test_load_config_names_unknown_fields_and_renames(tmp_path):
         load_config(str(typo), TomogramConfig)
 
 
+def test_load_config_rejects_a_field_set_in_two_tables(tmp_path: Path) -> None:
+    """Tables flatten into one namespace, so a key set twice used to be
+    resolved silently by table order."""
+    from specter.config import load_config
+
+    twice = tmp_path / "twice.toml"
+    twice.write_text(
+        'pdb_source = "1abc"\n[imaging]\nvoltage = 300.0\n[advanced]\nvoltage = 200.0\n'
+    )
+    with pytest.raises(ValueError, match=r"'voltage' in \[imaging\], \[advanced\]"):
+        load_config(str(twice))
+
+    top = tmp_path / "top.toml"
+    top.write_text('pdb_source = "1abc"\nvoltage = 300.0\n[imaging]\nvoltage = 200.0\n')
+    with pytest.raises(ValueError, match="the top level"):
+        load_config(str(top))
+
+
 def test_renamed_specimen_chunk_size_says_what_to_write_instead(tmp_path):
     """`specimen_chunk_size` shipped uncommented in the canonical micrograph
     config, so every existing copy of it carries the old spelling. Without an
@@ -294,6 +312,35 @@ def test_build_config_options_preserves_mixed_case_field_names() -> None:
     assert "deltaV_V" in names
     assert "deltaI_I" in names
     assert "deltav_v" not in names
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"), [("auto", "auto"), ("12", 12), (None, "auto")]
+)
+def test_an_int_or_auto_flag_takes_either(given: str | None, expected: object) -> None:
+    """`int | Literal["auto"]` fields take an integer or the word on the CLI,
+    and an unpassed flag leaves the config's own value."""
+    import click
+    from click.testing import CliRunner
+
+    from specter.cli._click_options import build_config_options, collect_overrides
+    from specter.config import ReconstructionConfig, apply_overrides
+
+    @click.command(params=build_config_options(ReconstructionConfig))
+    @click.pass_context
+    def cmd(ctx: click.Context, **_: object) -> None:
+        config = ReconstructionConfig("a.cs", "a.mrc", dose_per_angstrom=40.0)
+        apply_overrides(config, collect_overrides(ctx, exclude=set()))
+        click.echo(repr(config.micro_batchsize))
+
+    args = [] if given is None else ["--micro_batchsize", given]
+    result = CliRunner().invoke(cmd, args)
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == repr(expected)
+
+    bad = CliRunner().invoke(cmd, ["--micro_batchsize", "half"])
+    assert bad.exit_code == 2
+    assert "neither an integer nor one of 'auto'" in bad.output
 
 
 def test_bulk_materials_do_not_follow_the_structure_scattering_factors() -> None:
@@ -449,14 +496,16 @@ def test_hydrogen_settings_reach_pdb(monkeypatch, pipeline):
     be reproducible from its own recorded config. Unset still falls back to
     $CLIBD_MON, so nothing that relied on the variable changes.
     """
+    import specter.imaging._specimen as specimen_module
     import specter.pipelines._micrograph as micrograph_module
     import specter.pipelines._particles as particles_module
     from specter.config import MicrographConfig, ParticleStackConfig
 
-    mod, cls, run = (
-        (particles_module, ParticleStackConfig, "run_particle_stack")
+    # run_micrograph reads its model through Structure.from_pdb.
+    mod, cls, run, pdb_home = (
+        (particles_module, ParticleStackConfig, "run_particle_stack", particles_module)
         if pipeline == "particles"
-        else (micrograph_module, MicrographConfig, "run_micrograph")
+        else (micrograph_module, MicrographConfig, "run_micrograph", specimen_module)
     )
     seen: dict = {}
 
@@ -467,7 +516,7 @@ def test_hydrogen_settings_reach_pdb(monkeypatch, pipeline):
         seen.update(kwargs)
         raise _Stop
 
-    monkeypatch.setattr(mod, "PDB", _spy)
+    monkeypatch.setattr(pdb_home, "PDB", _spy)
     cfg = cls(
         pdb_source=str(Path(__file__).parent / "test_data" / "1mbo.cif"),
         readd_hydrogens=False,
@@ -644,3 +693,19 @@ def test_a_leading_tilde_in_a_path_field_is_expanded(tmp_path) -> None:
     apply_overrides(config, {"output_dir": "~/runs", "filename": "~stack"})
     assert config.output_dir == os.path.expanduser("~/runs")
     assert config.filename == "~stack"
+
+
+def test_simulation_and_reconstruction_default_to_one_curvature_sign() -> None:
+    """A default stack reconstructed with defaults must use one Ewald-sphere
+    sign: the particle help says a mismatch costs resolution."""
+    import dataclasses
+
+    from specter.config import ParticleStackConfig, ReconstructionConfig
+
+    def default(cls: type) -> str:
+        (field,) = (
+            f for f in dataclasses.fields(cls) if f.name == "ews_curvature_sign"
+        )
+        return field.default
+
+    assert default(ParticleStackConfig) == default(ReconstructionConfig) == "negative"

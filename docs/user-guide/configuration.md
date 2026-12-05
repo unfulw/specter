@@ -31,8 +31,8 @@ by name rather than ignored.
 A config file is a flat set of fields, grouped into tables for
 readability only. `specter simulate particles`, for instance, reads a
 `ParticleStackConfig`, whose fields sit in `configs/particle.toml` under
-`[data]`, `[specimen]`, `[microscope]`, `[absorption]`, `[sampling]`,
-`[models]`, `[postprocessing]`, `[compute]`, `[output]`, `[job]`, and
+`[data]`, `[specimen]`, `[microscope]`, `[phase_plate]`, `[absorption]`,
+`[sampling]`, `[models]`, `[postprocessing]`, `[compute]`, `[output]`, `[job]`, and
 `[advanced]`. The table names carry no meaning for the loader: it
 flattens every table into one namespace before validating the fields, so `[specimen]`'s `pdb_source`
 and `[microscope]`'s `voltage` end up as siblings on the same dataclass.
@@ -44,7 +44,7 @@ of the command's `--help`, ending in `[advanced]`: what a first run has
 to decide is above that table, and what has a default that is usually
 right is below it. Copies you edit are free to depart from that.
 
-Seven commands each have their own config dataclass, and all but
+Eight commands each have their own config dataclass, and all but
 `specter match particles` ship a canonical TOML:
 
 | Command | Config dataclass | Example TOML |
@@ -54,7 +54,9 @@ Seven commands each have their own config dataclass, and all but
 | `specter simulate tiltseries` | `TiltSeriesConfig` | `configs/tiltseries.toml` |
 | `specter build tomogram` | `TomogramConfig` | `configs/tomogram.toml` |
 | `specter build ice` | `IceCacheConfig` | `configs/ice.toml` |
+| `specter build potential` | `PotentialConfig` | `configs/potential.toml` |
 | `specter reconstruct particle` | `ReconstructionConfig` | `configs/reconstruct.toml` |
+| `specter reconstruct tomogram` | `TomogramReconstructionConfig` | `configs/reconstruct_tomogram.toml` |
 | `specter match particles` | `MatchConfig` | none |
 
 Every field a command accepts, along with its default and a one-line
@@ -120,7 +122,7 @@ Some fields accept either a constant or a `[low, high]` range sampled per
 particle, micrograph, or bead:
 
 - `specter simulate particles`: `dose`, `defocus`, `coincidence_radius`,
-  `astigmatism`, `astigmatism_angle`, `phaseshift`, `tiltx`, `tilty`,
+  `astigmatism`, `astigmatism_angle`, `phase_shift_rad`, `tiltx`, `tilty`,
   `trefoil1`, `trefoil2` and `tetrafoil1` to `tetrafoil4`.
 - `specter simulate micrograph`: `dose`, `defocus` and `coincidence_radius`.
 - `specter build tomogram`: `bead_roughness`.

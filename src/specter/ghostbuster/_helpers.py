@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-import lightning as L
 import torch
 from torch.optim.lr_scheduler import (
     CosineAnnealingWarmRestarts,
@@ -39,7 +38,8 @@ def _build_lr_scheduler(
     ----------
     scheduler : str
         One of "LambdaLR", "OneCycleLR", "CosineAnnealingWarmRestarts",
-        "MultiplicativeLR".
+        "MultiplicativeLR". "MultiplicativeLR" builds an ``ExponentialLR``
+        with ``gamma=0.9999`` per step.
     optimizer : torch.optim.Optimizer
         The volume optimiser.
     lr : float
@@ -185,19 +185,18 @@ def _apply_kmask_inplace(V: torch.Tensor, kmask_half: torch.Tensor | None) -> No
     V.data = torch.fft.irfftn(torch.fft.rfftn(V.data) * kmask_half, s=V.shape)
 
 
-def _log_current_lr(trainer: L.Trainer, lr: float | None, log_lrs: list[float]) -> None:
+def _log_current_lr(
+    schedulers: list[Any], lr: float | None, log_lrs: list[float]
+) -> None:
     """Append the volume optimiser's current LR to ``log_lrs``, if a scheduler is active."""
-    if lr is not None and trainer.lr_scheduler_configs:
-        log_lrs.append(
-            trainer.lr_scheduler_configs[0].scheduler.optimizer.param_groups[0]["lr"]
-        )
+    if lr is not None and schedulers:
+        log_lrs.append(schedulers[0].optimizer.param_groups[0]["lr"])
 
 
 def _build_epoch_metrics(
     total_loss: list[torch.Tensor],
-    norm_loss: list[torch.Tensor],
     lrs: list[float],
-    current_epoch: int,
+    batches_per_epoch: int,
     include_loss_std: bool = False,
     include_lr_min: bool = False,
 ) -> dict[str, Any]:
@@ -206,12 +205,14 @@ def _build_epoch_metrics(
 
     Parameters
     ----------
-    total_loss, norm_loss : list of torch.Tensor
+    total_loss : list of torch.Tensor
         Per-batch scalar losses logged during training.
     lrs : list of float
         Per-batch learning rate of the volume optimiser.
-    current_epoch : int
-        Zero-indexed epoch counter (``LightningModule.current_epoch``).
+    batches_per_epoch : int
+        Training batches per epoch on this rank
+        (``TrainingState.batches_per_epoch``). The epoch count follows from
+        it, a last partial epoch counting as one.
     include_loss_std : bool
         If True, include the per-epoch loss standard deviation.
     include_lr_min : bool
@@ -223,16 +224,14 @@ def _build_epoch_metrics(
         Keys: ``total_batches``, ``batches_per_epoch``, ``total_epochs``,
         ``total_loss``, ``epochs``.
     """
-    n_batches_per_epoch = len(total_loss) // max(current_epoch, 1)
-    if n_batches_per_epoch == 0:
-        n_batches_per_epoch = len(total_loss)
+    n_batches_per_epoch = max(int(batches_per_epoch), 1)
+    n_epochs = -(-len(total_loss) // n_batches_per_epoch)
 
     epochs: dict[str, Any] = {}
-    for epoch in range(current_epoch + 1):
+    for epoch in range(n_epochs):
         start = epoch * n_batches_per_epoch
         end = (epoch + 1) * n_batches_per_epoch
         ep_losses = [float(v) for v in total_loss[start:end]]
-        ep_norm = [float(v) for v in norm_loss[start:end]]
         ep_lrs = lrs[start:end]
         key = f"epoch_{epoch + 1:02d}"
 
@@ -258,16 +257,13 @@ def _build_epoch_metrics(
 
         epochs[key] = {
             "loss": loss_stats,
-            "norm_loss": {
-                "mean": sum(ep_norm) / len(ep_norm) if ep_norm else None,
-            },
             "lr": lr_stats,
         }
 
     return {
         "total_batches": len(total_loss),
         "batches_per_epoch": n_batches_per_epoch,
-        "total_epochs": current_epoch + 1,
+        "total_epochs": n_epochs,
         "total_loss": [float(v) for v in total_loss],
         "epochs": epochs,
     }

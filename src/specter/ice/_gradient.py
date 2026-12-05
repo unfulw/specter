@@ -5,25 +5,37 @@ positions against a structure-factor target and the MLBOP energy.
 
 from __future__ import annotations
 
+import math
+import time
 from typing import Any, Callable
 
-import lightning as L
+from .._device_module import DeviceModule
 import torch
 import torch.nn.functional as F
 
 from ..arrays import radial_profile_3d, soft_voxelize_coordinates
-from ..fft import fft3, fftconvolve
-from ..progress import ProgressManager, track
-from ._energy import MLBOP, NeighborListCache, mlbop_energy_summary
+from ..constants import molar_mass_of_water
+from ..fft import fft3
+from ..progress import ProgressManager
+from ._energy import (
+    LDA_ENERGY_PER_ATOM_EV,
+    MLBOP,
+    NeighborListCache,
+    mlbop_energy_summary,
+)
 from ._helpers import ndensity_of_amorphous_ice
-from ._kernels import build_water_kernel
 from ._kernels import (
     compute_native_target,
     ice_kspace_radial_grid,
     interpolate_target_kernel,
     load_mdsim_f_radial_avg,
 )
-from specter.options import IceOptimizer, ScatteringFactors
+from specter.options import IceOptimizer
+
+# Langevin anneal units: energies in eV, lengths in A, time in fs, mass in amu.
+_BOLTZMANN_EV_PER_K = 8.617333262e-5
+_EV_PER_AMU_A_TO_A_PER_FS2 = 9.648533212e-3
+_WATER_MASS_AMU = molar_mass_of_water  # one ML-BOP site is one H2O molecule
 
 
 class _PlateauStop:
@@ -74,7 +86,7 @@ def _wrap_coords(x: torch.Tensor, L: float) -> torch.Tensor:
     return (x + L / 2) % L - L / 2
 
 
-class GradientSKIcemaker(L.LightningModule):
+class GradientSKIcemaker(DeviceModule):
     """
     Differentiable S(k)-matching ice coordinate generator.
 
@@ -104,14 +116,6 @@ class GradientSKIcemaker(L.LightningModule):
         which does not depend on this parameter.
     device : str or torch.device
         Computation device.
-    parameterization : str, optional
-        Atomic scattering-factor parameterization for the ice kernel:
-        ``'kirkland'``, ``'lobato'``, or ``'shtyrov'``. Default
-        ``'kirkland'``: Shtyrov fits bonded species of BIOMOLECULES over
-        0.011-0.62 1/A, so bulk ice is out of its domain and its k=0 limit
-        (which is what a mean inner potential is) extrapolates below the
-        fitted range. Kirkland, Lobato and Peng are per-element and valid at
-        k=0, and agree with each other there; see `build_water_kernel`.
     progressbars : bool, optional
         Whether to show progress bars. Default is True.
     mdsim_target_path : str, optional
@@ -152,14 +156,12 @@ class GradientSKIcemaker(L.LightningModule):
         nz: int | None = None,
         min_distance: float = 2.0,
         device: str | torch.device = "cpu",
-        parameterization: ScatteringFactors = "kirkland",
         progressbars: bool = True,
         mdsim_target_path: str | None = None,
     ) -> None:
         super().__init__()
         self.min_distance = min_distance
         self.progressbars = progressbars
-        self.parameterization = parameterization
 
         self.n = n
         self.nz = nz if nz is not None else n
@@ -167,9 +169,6 @@ class GradientSKIcemaker(L.LightningModule):
         self.box_x = self.n * self.dx
         self.box_y = self.n * self.dx
         self.box_z = self.nz * self.dx
-        self._ice_kernel: torch.Tensor = build_water_kernel(
-            self.dx, self.parameterization
-        )
 
         self.n_molecules = int(
             ndensity_of_amorphous_ice * self.box_x * self.box_y * self.box_z
@@ -352,14 +351,12 @@ class GradientSKIcemaker(L.LightningModule):
         if mlbop_strength > 0.0:
             model = MLBOP(device=pos.device)
             box = (self.box_x, self.box_y, self.box_z)
-            mlbop_result = model.compute_energy(
-                pos,
-                box_size=box,
-                pbc=True,
-                neighbor_cache=neighbor_cache,
-                compute_dtype=torch.float32,
-            )
-            e_per_atom = mlbop_result["E_per_atom"]
+            if neighbor_cache is not None:
+                e_per_atom = model.total_energy(pos, box, neighbor_cache) / pos.shape[0]
+            else:
+                e_per_atom = model.compute_energy(
+                    pos, box_size=box, pbc=True, compute_dtype=torch.float32
+                )["E_per_atom"]
             if mlbop_target is None:
                 mlbop_penalty = e_per_atom
             else:
@@ -411,13 +408,7 @@ class GradientSKIcemaker(L.LightningModule):
 
         def closure() -> torch.Tensor:
             opt.zero_grad()
-            energy = model.compute_energy(
-                pos,
-                box_size=box,
-                pbc=True,
-                neighbor_cache=neighbor_cache,
-                compute_dtype=torch.float32,
-            )["E_per_atom"]
+            energy = model.total_energy(pos, box, neighbor_cache) / pos.shape[0]
             energy.backward()
             return energy
 
@@ -437,6 +428,174 @@ class GradientSKIcemaker(L.LightningModule):
         finally:
             _pbar.close()
             _manager.release(_pbar_pos)
+
+    def anneal(
+        self,
+        t_high: float = 220.0,
+        t_low: float = 130.0,
+        hold_steps: int = 1000,
+        cool_steps: int = 7071,
+        dt: float = 10.0,
+        friction: float = 0.001,
+        prerelax_steps: int = 30,
+        quench_steps: int = 50,
+    ) -> dict[str, float]:
+        """
+        Anneal the current positions under the ML-BOP potential.
+
+        Langevin dynamics (BAOAB splitting) holds the cell at `t_high`,
+        cools it linearly to `t_low`, then L-BFGS quenches it to the nearest
+        energy minimum (the inherent structure, effectively 0 K). Run it between :meth:`init_random` and
+        :meth:`optimize` (with ``prerelax_steps=0`` there, since the anneal
+        has already relaxed the cell).
+
+        The S(k) loss and the ML-BOP energy are both global averages, so
+        :meth:`optimize` alone can match them with a mixture of three-, four-
+        and five-coordinated molecules: from a random start it leaves about
+        40% of molecules with exactly four O neighbours inside the first
+        g(r) minimum (3.33 A), against 94% in the LDA-80K MD reference.
+        Changing a molecule's coordination means breaking one contact and
+        forming another, an uphill move gradient descent does not make.
+        Thermal motion does, and cooling lets the network settle into the
+        tetrahedral arrangement the ML-BOP three-body term favours.
+
+        The defaults hold 10 ps at 220 K and cool at 1.27 K/ps to 130 K
+        (71 ps), then quench. At the library geometry (``n=256, dx=1.0``,
+        527k molecules) this and a following :meth:`optimize` took 2.2 to
+        2.5 min on an L40 (8 ms per anneal step, on the Triton kernels of
+        :meth:`~specter.ice._energy.MLBOP.total_energy`) and gave 75%
+        four-coordinated molecules, an ML-BOP energy of -0.414 to -0.415
+        eV/atom against the -0.413 target, and an S(k) loss of 4e-8 to
+        5e-8 (seeds 0 and 1). On the torch ML-BOP path the same run took
+        7.2 min, and the first version of this anneal (5 fs, friction
+        0.01/fs, 110 ps of cooling to 80 K) 12.8 min, for 74%, -0.407
+        eV/atom and 1.8e-7. The settings were chosen on a 100 A cell:
+
+        * a 10 fs step matched 5 fs on every measure; 15 fs did too, but
+          is not the default.
+        * friction 0.001/fs let the network rearrange faster than 0.01/fs
+          in the same simulated time (77% against 74%); 0.0003/fs gave
+          no further gain.
+        * continuing the ramp from 130 K to 80 K added 2 points of
+          four-coordination at 40% more time; halving the ramp lost 6.
+
+        The MD reference itself was cooled at 5 K/ns, about 250 times more
+        slowly, and is 94% four-coordinated.
+
+        The anneal has no voxel grid or FFT, so a step costs a small
+        fraction of an :meth:`optimize` closure. The cell volume is fixed
+        (NVT), at the density set by :meth:`init_random`.
+
+        Parameters
+        ----------
+        t_high : float, optional
+            Hold temperature in K. Default 220.
+        t_low : float, optional
+            Temperature in K the ramp ends at, before the quench. Default
+            130.
+        hold_steps : int, optional
+            Steps held at `t_high`. Default 1000 (10 ps).
+        cool_steps : int, optional
+            Steps of the linear ramp from `t_high` to `t_low`. Default 7071
+            (71 ps).
+        dt : float, optional
+            Time step in fs. Default 10, twice the MD reference's.
+        friction : float, optional
+            Langevin friction in 1/fs. Default 0.001.
+        prerelax_steps : int, optional
+            L-BFGS steps on the energy alone before the dynamics, removing
+            the overlaps of a random start that would otherwise blow the
+            first steps up. Default 30; 0 skips it.
+        quench_steps : int, optional
+            L-BFGS steps on the energy alone after the dynamics. Default 50.
+
+        Returns
+        -------
+        dict[str, float]
+            ``E_per_atom`` after the quench (eV) and ``wall_time`` (s).
+
+        References
+        ----------
+        .. [1] Leimkuhler, B., & Matthews, C. (2012). Rational construction
+           of stochastic numerical methods for molecular sampling. *Applied
+           Mathematics Research eXpress*. https://doi.org/10.1093/amrx/abs010
+        """
+        assert self.positions is not None, "Call init_random() first"
+        started = time.perf_counter()
+        model = MLBOP(device=self.device)
+        box = (self.box_x, self.box_y, self.box_z)
+        # A wider skin than the optimiser's: at 220 K the fastest of 5e5
+        # atoms crosses skin / 2 within a few steps, and a 2 A skin halves
+        # the rebuilds of a 1 A one (876 against 1950 over the default
+        # schedule) at no extra cost per step.
+        cache = NeighborListCache(skin=2.0)
+
+        pos = self.positions.to(self.device, dtype=torch.float64).clone()
+        if prerelax_steps > 0:
+            pos.requires_grad_(True)
+            self._prerelax(pos, prerelax_steps, cache)
+            pos = pos.detach()
+
+        def force(x: torch.Tensor) -> torch.Tensor:
+            x = x.detach().requires_grad_(True)
+            (grad,) = torch.autograd.grad(model.total_energy(x, box, cache), x)
+            return -grad
+
+        # eV / (amu A) -> A / fs^2
+        to_accel = _EV_PER_AMU_A_TO_A_PER_FS2 / _WATER_MASS_AMU
+        decay = math.exp(-friction * dt)
+        vel = torch.zeros_like(pos)
+        f = force(pos)
+        n_total = hold_steps + cool_steps
+        manager = ProgressManager()
+        pbar, pbar_pos = manager.get_pbar(
+            range(n_total),
+            desc="ML-BOP anneal",
+            disable=not self.progressbars,
+            transient=True,
+        )
+        try:
+            for step in pbar:
+                ramp = max(0, step - hold_steps) / max(cool_steps, 1)
+                temp = t_high + (t_low - t_high) * ramp
+                sigma = math.sqrt(
+                    _BOLTZMANN_EV_PER_K
+                    * temp
+                    / _WATER_MASS_AMU
+                    * _EV_PER_AMU_A_TO_A_PER_FS2
+                )
+                vel += 0.5 * dt * f * to_accel
+                pos += 0.5 * dt * vel
+                vel = decay * vel + math.sqrt(1.0 - decay * decay) * sigma * (
+                    torch.randn_like(vel)
+                )
+                pos += 0.5 * dt * vel
+                # Not wrapped into the cell here: the neighbour cache measures
+                # displacement from where it was built, so an atom wrapped
+                # across the boundary reads as having moved a cell length and
+                # forces a rebuild. With 5e5 atoms some atom crosses nearly
+                # every step, which made rebuilds 60% of the anneal's time.
+                # The pair vectors carry their own periodic shifts, so the
+                # forces do not need wrapped positions.
+                f = force(pos)
+                vel += 0.5 * dt * f * to_accel
+                if step % 500 == 0:
+                    pbar.set_postfix(T=f"{temp:.0f} K")
+        finally:
+            pbar.close()
+            manager.release(pbar_pos)
+
+        self._wrap_positions_(pos)
+        if quench_steps > 0:
+            pos.requires_grad_(True)
+            self._prerelax(pos, quench_steps, cache)
+            pos = pos.detach()
+
+        self.positions = pos.float().cpu()
+        return {
+            "E_per_atom": self.mlbop_energy()["E_per_atom"],
+            "wall_time": time.perf_counter() - started,
+        }
 
     def _run_steps(
         self,
@@ -519,7 +678,7 @@ class GradientSKIcemaker(L.LightningModule):
         record_every: int = 5,
         rep_strength: float = 0.0,
         mlbop_strength: float = 0.5,
-        mlbop_target: float | None = -0.413,
+        mlbop_target: float | None = LDA_ENERGY_PER_ATOM_EV,
         tol: float | None = 1e-3,
         patience: int = 10,
         history_size: int = 100,
@@ -784,150 +943,6 @@ class GradientSKIcemaker(L.LightningModule):
                 voxel_size=self.dx,
                 periodic=True,
             )
-
-    def generate_ice_deltas(
-        self,
-        batchsize: int = 1,
-        n_steps: int = 400,
-        lr: float = 1.0,
-        rep_strength: float = 0.0,
-        mlbop_strength: float = 0.5,
-        mlbop_target: float | None = -0.413,
-        init_positions: torch.Tensor | None = None,
-        tol: float | None = 1e-3,
-        patience: int = 10,
-    ) -> torch.Tensor:
-        """
-        Run ``batchsize`` independent L-BFGS optimisations and return soft-voxelized
-        ice position volumes, without convolving with scattering potentials.
-
-        Each volume uses a fresh random initialisation then L-BFGS optimisation.
-        Result is stored as ``self.current_icedeltas``.
-
-        Parameters
-        ----------
-        batchsize : int
-            Number of independent ice volumes.
-        n_steps : int
-            L-BFGS outer iterations per volume (upper bound — see ``tol``).
-            Default is 400 (see :meth:`optimize`).
-        lr : float
-            L-BFGS initial step size (line search adapts it automatically).
-        rep_strength : float, optional
-            Weight of the artificial pair-exclusion penalty.  Default is 0.0
-            (disabled in favor of ``mlbop_strength``; see :meth:`optimize`).
-        mlbop_strength : float, optional
-            Weight of the ML-BOP-energy-based penalty, the default
-            alternative to ``rep_strength`` (see :meth:`_sk_loss` and
-            :meth:`optimize`).  Default is 0.5.
-        mlbop_target : float or None, optional
-            Matches ``E_per_atom`` to this value instead of minimizing it
-            unboundedly (see :meth:`_sk_loss`).  Default is -0.413, matching
-            real LDA-80K MD ice.
-        tol : float or None, optional
-            Early-stopping tolerance forwarded to :meth:`optimize`. Default
-            is 1e-3; set to ``None`` to always run the full ``n_steps``.
-        patience : int, optional
-            Early-stopping patience forwarded to :meth:`optimize`. Default
-            is 10.
-
-        Returns
-        -------
-        icedeltas : torch.Tensor
-            Soft-voxelized ice position volumes, shape (batchsize, nz, n, n).
-        """
-        results = []
-        for i in track(
-            range(batchsize),
-            description="Generating ice volumes",
-            disable=not self.progressbars or batchsize == 1,
-            transient=True,
-        ):
-            if init_positions is None:
-                self.init_random()
-            else:
-                self.positions = init_positions
-            self.optimize(
-                n_steps=n_steps,
-                lr=lr,
-                optimizer="lbfgs",
-                record_every=n_steps,
-                rep_strength=rep_strength,
-                mlbop_strength=mlbop_strength,
-                mlbop_target=mlbop_target,
-                tol=tol,
-                patience=patience,
-            )
-            results.append(self.voxelize())
-        self.current_icedeltas = torch.stack(results)
-        return self.current_icedeltas
-
-    def generate_ice(
-        self,
-        batchsize: int = 1,
-        n_steps: int = 400,
-        lr: float = 1.0,
-        rep_strength: float = 0.0,
-        mlbop_strength: float = 0.5,
-        mlbop_target: float | None = -0.413,
-        tol: float | None = 1e-3,
-        patience: int = 10,
-    ) -> torch.Tensor:
-        """
-        Run ``batchsize`` independent L-BFGS optimisations and return convolved
-        ice potential volumes.
-
-        Each volume uses a fresh random initialisation, then L-BFGS, then
-        convolution with the Kirkland O potential kernel.
-
-        Parameters
-        ----------
-        batchsize : int
-            Number of independent ice volumes.
-        n_steps : int
-            L-BFGS outer iterations per volume (upper bound — see ``tol``).
-            Default is 400 (see :meth:`optimize`).
-        lr : float
-            L-BFGS initial step size (line search adapts it automatically).
-        rep_strength : float, optional
-            Weight of the artificial pair-exclusion penalty.  Default is 0.0
-            (disabled in favor of ``mlbop_strength``; see :meth:`optimize`).
-        mlbop_strength : float, optional
-            Weight of the ML-BOP-energy-based penalty, the default
-            alternative to ``rep_strength`` (see :meth:`_sk_loss` and
-            :meth:`optimize`).  Default is 0.5.
-        mlbop_target : float or None, optional
-            Matches ``E_per_atom`` to this value instead of minimizing it
-            unboundedly (see :meth:`_sk_loss`).  Default is -0.413, matching
-            real LDA-80K MD ice.
-        tol : float or None, optional
-            Early-stopping tolerance forwarded to :meth:`optimize`. Default
-            is 1e-3; set to ``None`` to always run the full ``n_steps``.
-        patience : int, optional
-            Early-stopping patience forwarded to :meth:`optimize`. Default
-            is 10.
-
-        Returns
-        -------
-        ice : torch.Tensor
-            Convolved ice potential volumes, shape (batchsize, nz, n, n).
-        """
-        self.generate_ice_deltas(
-            batchsize=batchsize,
-            n_steps=n_steps,
-            lr=lr,
-            rep_strength=rep_strength,
-            mlbop_strength=mlbop_strength,
-            mlbop_target=mlbop_target,
-            tol=tol,
-            patience=patience,
-        )
-        return fftconvolve(
-            self.current_icedeltas,
-            self._ice_kernel.unsqueeze(0),
-            mode="same",
-            axes=(-3, -2, -1),
-        )
 
     def mlbop_energy(self, pbc: bool = True) -> dict[str, float]:
         """

@@ -43,13 +43,21 @@ References
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
+import roma
 import torch
 
 import torch.nn.functional as F
 
-from ...rotations._random import random_rotation_matrix
-from ...rotations._volume import build_affine_matrix, rotate_volume
+from ...random_seed import derive_seed
+from ...rotations import (
+    build_affine_matrix,
+    random_rotation_matrix,
+    resample_viewing_directions,
+    rotate_volume,
+)
 
 # Above this allowed-fraction, draw centers uniformly from the whole grid
 # and let the occupancy test reject the rest, instead of enumerating the
@@ -240,6 +248,7 @@ def _rotation_cache(
     device: torch.device | str,
     seed: int | None,
     pool_factor: int = 1,
+    orientations: torch.Tensor | None = None,
 ) -> tuple[
     list[np.ndarray],
     list[tuple],
@@ -261,6 +270,9 @@ def _rotation_cache(
     first keeps containment per orientation, which is what makes coarse
     packing exact rather than merely close.
 
+    With `orientations` (unit quaternions, shape (m, 4)) the cache is drawn
+    from those poses' viewing directions rather than uniformly.
+
     Also returns each orientation's shape and half-shape as plain Python
     ints, and whether its own center voxel is solid. Both exist purely to
     keep the RSA loop off numpy: at a 0.2% hit rate the loop runs ~300k
@@ -274,6 +286,12 @@ def _rotation_cache(
         Trimmed boolean footprint per orientation.
     geom : list of tuple
         ``(nz, ny, nx, hz, hy, hx)`` per orientation, Python ints.
+    centre_solid : list of bool
+        Whether the footprint's own center voxel is set. Only when it is
+        does "center voxel already occupied" imply a guaranteed collision,
+        which is what licenses the loop's cheap pre-test -- a molecule with
+        a hollow center (a shell, a channel) can legitimately be placed
+        over an occupied center voxel.
     probes : list of np.ndarray
         Up to `_N_PROBE` (i, j, k) indices of set voxels per orientation,
         sampled once. A placement whose footprint covers an occupied voxel
@@ -282,12 +300,6 @@ def _rotation_cache(
         time, which is what makes it worth checking a few dozen voxels
         before the full footprint (measured 7.3 us against 46.6 us, and
         catching 100% of rejections at 25% occupancy).
-    centre_solid : list of bool
-        Whether the footprint's own center voxel is set. Only when it is
-        does "center voxel already occupied" imply a guaranteed collision,
-        which is what licenses the loop's cheap pre-test -- a molecule with
-        a hollow center (a shell, a channel) can legitimately be placed
-        over an occupied center voxel.
     origin_offsets : np.ndarray
         Per orientation, where the molecule origin sits relative to the
         footprint's anchor voxel ``(hz, hy, hx)``, in voxels of `mask`'s own
@@ -310,10 +322,16 @@ def _rotation_cache(
     R : torch.Tensor
         The rotation matrices, shape (n_orientations, 3, 3).
     """
-    gen = torch.Generator(device="cpu")
-    if seed is not None:
-        gen.manual_seed(seed)
-    R = random_rotation_matrix(n_orientations)
+    generator = None if seed is None else torch.Generator().manual_seed(seed)
+    if orientations is None:
+        R = random_rotation_matrix(n_orientations, generator=generator)
+    else:
+        # The cache samples the source's viewing directions instead of SO(3).
+        R = roma.unitquat_to_rotmat(
+            resample_viewing_directions(
+                orientations, n_orientations, generator=generator
+            )
+        )
     if R.dim() == 2:
         R = R.unsqueeze(0)
     theta = build_affine_matrix(R.to(device))
@@ -471,7 +489,7 @@ def _placement_positions(
 
     The canvas a copy is rendered into maps voxel ``k`` to ``(k - n // 2) *
     voxel`` per axis (`~specter.arrays.clip_insert_bounds`,
-    `~specter.crowding.insert_particles_into_micrograph`), and packing voxel
+    `~specter.arrays.insert_particles_into_micrograph`), and packing voxel
     ``j`` covers fine voxels ``[j * pool_factor, (j + 1) * pool_factor)`` of
     it. So the origin of a footprint anchored at packing voxel ``c`` is on
     fine voxel ``c * pool_factor + offset``, and its position is that
@@ -519,6 +537,7 @@ def pack_shapes_3d(
     clip_axes: tuple[bool, bool, bool] = (False, False, False),
     pool_factor: int = 1,
     canvas_shape: tuple[int, int, int] | None = None,
+    species_orientations: Sequence[torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Pack rigid molecular shapes into a voxel grid via Random Sequential
@@ -539,8 +558,9 @@ def pack_shapes_3d(
         A per voxel, shared by `species_masks`, `occupancy` and `region_mask`.
     occupancy : torch.Tensor, optional
         Boolean (Z, Y, X) grid, True where an instance may NOT go. Seed it
-        with membranes/filaments/carbon already rendered. Modified in place
-        as instances are placed. Default None (empty).
+        with membranes/filaments/carbon already rendered. The argument is
+        not modified: the packer works on a copy and returns the updated
+        grid as `occupancy`. Default None (empty).
     region_mask : torch.Tensor, optional
         Boolean (Z, Y, X); each attempt's anchor voxel (the middle of its
         trimmed footprint, not necessarily the molecule origin) is drawn
@@ -622,6 +642,9 @@ def pack_shapes_3d(
         that is true across species but not within a stage, which is the
         only thing this counter spans.)
     seed : int, optional
+        Seeds every draw: the RSA loop's, and each species' orientation
+        set (from ``derive_seed(seed, species)``). Default None draws the
+        orientations from the global torch stream.
     device : str or torch.device, optional
         Device for the rotation cache only; the RSA loop is numpy on the
         host, where the collision test is already 0.08 ms.
@@ -648,6 +671,13 @@ def pack_shapes_3d(
         pool_factor)``. Needed to place each copy on the render grid's own
         centre, which a coarse grid that overhangs the canvas does not
         share. Default None: ``grid_shape * pool_factor``.
+    species_orientations : sequence of torch.Tensor or None, optional
+        Per species, source poses (unit quaternions, shape (m, 4), roma
+        ``xyzw``) whose viewing directions its rotation cache is drawn
+        from, each with a uniform in-plane angle
+        (`~specter.rotations.resample_viewing_directions`); None for a
+        species with uniform orientations. Default None: every species
+        uniform.
 
     Returns
     -------
@@ -656,7 +686,7 @@ def pack_shapes_3d(
         molecule's origin (the frame of `species_masks`, which is the frame
         its potential template is built in) lands, in the render grid's
         convention that voxel ``k`` is at ``(k - n // 2) * voxel`` -- the one
-        `~specter.crowding.insert_particles_into_micrograph` stamps with.
+        `~specter.arrays.insert_particles_into_micrograph` stamps with.
         Each is a whole render voxel, and rendering a copy there reproduces
         the footprint that was collision-tested (see `_placement_positions`).
     rotations : torch.Tensor
@@ -746,7 +776,12 @@ def pack_shapes_3d(
             continue
         cache, geom, centre_solid, probes, origin_offsets, fine_reach, R = (
             _rotation_cache(
-                species_masks[int(s)], n_orientations, device, seed, pool_factor
+                species_masks[int(s)],
+                n_orientations,
+                device,
+                None if seed is None else derive_seed(seed, int(s)),
+                pool_factor,
+                None if species_orientations is None else species_orientations[int(s)],
             )
         )
         R_np = R.cpu().numpy()

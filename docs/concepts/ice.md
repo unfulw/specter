@@ -54,6 +54,45 @@ relaxation against the ML-BOP energy (Chan et al. 2019) alone
 (`prerelax_steps`, 30 by default) first removes the overlapping molecules of
 that start, since the full loss would otherwise spend its first several
 hundred evaluations on nothing else.
+
+### Annealing
+
+The \(S(k)\) loss and the ML-BOP energy are both averages over the cell,
+so gradient descent alone can satisfy them with a mixture of three-, four-
+and five-coordinated molecules. From a random start, `optimize` leaves about
+40% of molecules with exactly four O neighbours within the first minimum of
+the reference \(g(r)\) (3.33 Å), against 94% in the LDA-80K MD frame.
+Changing a molecule's coordination means breaking one contact and forming
+another, which first raises the energy, and gradient descent does not take
+uphill steps.
+
+`GradientSKIcemaker.anneal` therefore runs Langevin dynamics on the ML-BOP
+potential before the main optimisation, integrated with the BAOAB splitting
+(Leimkuhler & Matthews 2012) with a 10 fs time step and a friction of
+0.001 fs⁻¹. The cell is held at 220 K for 10 ps, cooled linearly to 130 K
+over 71 ps, and then relaxed by L-BFGS to the nearest energy minimum. Thermal motion lets
+contacts break and reform, and cooling lets the network settle into the
+tetrahedral arrangement that the ML-BOP three-body term favours. The cell
+volume is fixed, at the density set by `init_random`. `optimize` then
+restores the \(S(k)\) match in a few tens of steps.
+
+At the bundled library's geometry (256 Å cell, 1 Å per voxel, 527 178
+molecules), the anneal and the following `optimize` took 2.2 to 2.5 min on
+an L40. They left 75% of molecules four-coordinated, against about 40% for
+`optimize` alone, with an ML-BOP energy of \(-0.414\) to \(-0.415\)
+eV/atom against the \(-0.413\) target and an \(S(k)\) loss of
+\(4 \times 10^{-8}\) to \(5 \times 10^{-8}\) over two seeds. The anneal has no voxel grid or FFT,
+so a step costs a small fraction of an `optimize` evaluation.
+
+The schedule was chosen on a 100 Å cell. A 10 fs step matched a 5 fs step
+on every measure. A friction of 0.001 fs⁻¹ let the network rearrange faster
+than 0.01 fs⁻¹ in the same simulated time, raising the four-coordinated
+fraction from 74% to 77%. Continuing the ramp from 130 K to 80 K added two
+points at 40% more time, and halving the ramp lost six. The MD reference
+itself was cooled at 5 K/ns.
+
+### Combined loss
+
 L-BFGS then optimises the positions (the default; Adam is also available)
 against the combined loss
 
@@ -241,9 +280,10 @@ default; `"gaussian"` is reachable only through those functions. The
 step of variance \(\sigma_0^2\) per axis per e⁻/Å², so that
 \(\rho_k(\tau) = e^{-2\pi^2\sigma_0^2 k^2 \tau}\); they measured
 \(\sigma_0^2 = 0.38\) Å² per e⁻/Å² from the 3.7 Å ring at 300 kV. The
-`"relaxed"` model is measured instead. Periodic 256 Å boxes of library ice
-were evolved by such Gaussian kicks, each followed by the library's own
-\(S(k)\) and ML-BOP relaxation so that every state is water, and the
+`"relaxed"` model is measured instead. Periodic 256 Å boxes of library ice,
+from the library as it stood before the anneal, were evolved by such
+Gaussian kicks, each followed by the library's own \(S(k)\) and ML-BOP
+relaxation so that every state is water, and the
 coherence was measured without a grid, from the structure factor of all
 527,178 molecules at reciprocal-lattice vectors of the box, over lags of 1 to
 60 steps. It is compressed rather than exponential: every shell from 90 Å to
@@ -295,6 +335,10 @@ fade the solvent that the exposure filter already decorrelates.
   target without a matching structural reference produces a configuration
   matched to an arbitrary energy rather than to a physically grounded
   phase.
+- **The anneal is far faster than the MD it stands in for.** It cools at
+  about 1300 K/ns against the reference's 5 K/ns, and leaves 75% of
+  molecules four-coordinated against 94%; most of the rest have five
+  neighbours.
 - **The relaxed coherence comes from an optimiser, not molecular dynamics.**
   The relaxation step matches a structure factor and an energy; its
   long-wavelength time scales are the least certain part of the model, and
@@ -319,6 +363,16 @@ fade the solvent that the exposure filter already decorrelates.
   ice statistics of its own exposure, but every tilt filters the same
   underlying configuration, whereas the real ice has rearranged between
   tilts.
+- **The relaxed coherence was measured on less tetrahedral ice than the
+  library now holds.** Started from the annealed library, the same
+  kick-and-relax steps fell from 75% four-coordinated molecules to 43%
+  within four steps: a kick of 0.27 Å² per axis breaks contacts that the
+  short, gradient-only relaxation cannot rebuild. Adding an anneal to each
+  step does not close the gap: a few picoseconds at 130 K
+  rebuilt the network only to 51-57%, and the full library anneal, which
+  rebuilt it to 77%, moved molecules 0.89 Å² per axis on unkicked ice,
+  three times the kick, so the trajectory would measure the anneal rather
+  than the beam. How much the coherence of 75% ice differs is not known.
 - **Long-wavelength ice power differs between library and relaxed ice.**
   After many kick-and-relax steps the ice carries 0.5 to 0.9 of the
   library's density fluctuation at 10 to 90 Å. Both are outputs of the same
@@ -370,6 +424,10 @@ fade the solvent that the exposure filter already decorrelates.
 - Kirkland, E. J. (2010). *Advanced computing in electron microscopy* (2nd
   ed.). Springer.
   [doi:10.1007/978-1-4419-6533-2](https://doi.org/10.1007/978-1-4419-6533-2)
+- Leimkuhler, B., & Matthews, C. (2012). Rational construction of
+  stochastic numerical methods for molecular sampling. *Applied Mathematics
+  Research eXpress*.
+  [doi:10.1093/amrx/abs010](https://doi.org/10.1093/amrx/abs010)
 - Liu, D. C., & Nocedal, J. (1989). On the limited memory BFGS method for
   large scale optimization. *Mathematical Programming*, 45(1–3), 503–528.
   [doi:10.1007/BF01589116](https://doi.org/10.1007/BF01589116)

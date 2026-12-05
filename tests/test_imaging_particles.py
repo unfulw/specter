@@ -4,9 +4,21 @@ The particle chain (`specter.imaging`) against the generator it replaced.
 The references under ``tests/test_data/imaging_particles_*.pt`` are the
 outputs of the retired `ImageGenerator`/`ImageGeneratorFromCoordinates` on
 these exact inputs and seeds, written once while both existed. The chain was
-bit-identical to them then, so the exact comparisons here still hold it to
-the generator's draws and noise; the inexact ones are the two places the
-chain applies the same product in a different order.
+bit-identical to them then. The noisy cases are still compared exactly, which
+holds the chain to the generator's draws and noise. The noiseless ones are
+compared to float32 rounding (`ROUNDING`): their FFTs round differently on
+other platforms and devices (on Linux, CPU or A100, the references written on
+macOS differ by 1-3e-7 of the peak), so an exact match only held on the
+machine that wrote them. The two looser comparisons (`LOOSE`) are the places
+the chain applies the same product in a different order.
+
+The cases with random ice (``crowded_solvated_noisy``, ``specimen_damage``,
+``material_absorption``, ``atoms``) were re-recorded from the chain on
+2026-11-07, when `RandomIcemaker` began convolving its waters periodically
+(the generator's linear convolution left each face plane at 85-94% of the
+interior's potential): from then on they pin the chain, not the generator.
+``specimen_damage`` was re-recorded again on 2026-11-21, when the dose
+envelope began filtering the specimen's occupancy with its potential.
 """
 
 from __future__ import annotations
@@ -21,12 +33,20 @@ from specter.imaging import CTF, Exposure, Poses, Specimen, simulate_particles
 from specter.ice import RandomIcemaker
 
 REFERENCES = Path(__file__).parent / "test_data"
+#: The retired generator rotated the template trilinearly; the comparisons hold
+#: the rest of the chain to it, so they rotate the same way. Exact rotation, the
+#: chain's default, is tested in test_exact_rotation.py.
+RETIRED = dict(rotate_mode="real")
 
 N = 4
 NXY = 24
 PIXEL = 1.5
 VOLTAGE = 300.0
 DOSE = 30.0
+#: Relative tolerance for a noiseless reference: float32 rounding, with margin.
+ROUNDING = 2e-6
+#: Relative tolerance where the chain reorders the product (see the docstring).
+LOOSE = 1e-5
 
 
 def _template() -> torch.Tensor:
@@ -53,6 +73,25 @@ def _reference(name: str) -> torch.Tensor:
     return torch.load(REFERENCES / f"imaging_particles_{name}.pt", weights_only=True)
 
 
+def _assert_close(
+    got: torch.Tensor, want: torch.Tensor, rtol: float = ROUNDING
+) -> None:
+    """
+    Assert ``got`` matches a stored reference to ``rtol`` of its peak.
+
+    Parameters
+    ----------
+    got : torch.Tensor
+        The chain's output.
+    want : torch.Tensor
+        The stored reference.
+    rtol : float
+        Allowed difference, relative to each value and to the reference's peak.
+    """
+    assert got.shape == want.shape
+    assert torch.allclose(got, want, rtol=rtol, atol=rtol * float(want.abs().max()))
+
+
 def test_noiseless_images_match_image_generator() -> None:
     poses, ctf = _inputs()
     want = _reference("noiseless")
@@ -64,11 +103,10 @@ def test_noiseless_images_match_image_generator() -> None:
             Exposure(DOSE),
             voltage=VOLTAGE,
             batch_size=N,
-            scatter=dict(pad_fft=True),
+            scatter=dict(**RETIRED, pad_fft=True),
             camera=dict(noise=None),
         )
-    assert got.array.shape == want.shape
-    assert torch.equal(got.array, want)
+    _assert_close(got.array, want)
 
 
 def test_crowded_solvated_noisy_images_match_image_generator() -> None:
@@ -90,7 +128,7 @@ def test_crowded_solvated_noisy_images_match_image_generator() -> None:
             voltage=VOLTAGE,
             seed=7,
             batch_size=2,
-            scatter=dict(pad_fft=True),
+            scatter=dict(**RETIRED, pad_fft=True),
         )
     assert torch.equal(got.array, want)
 
@@ -109,16 +147,16 @@ def test_specimen_damage_matches_image_generator() -> None:
             voltage=VOLTAGE,
             seed=7,
             batch_size=N,
-            scatter=dict(pad_fft=True),
+            scatter=dict(**RETIRED, pad_fft=True),
             camera=dict(noise=None),
         )
-    assert torch.equal(got.array, want)
+    _assert_close(got.array, want)
 
 
 def test_a_slice_of_the_stack_draws_what_the_stack_drew() -> None:
     poses, ctf = _inputs()
     specimen = Specimen(_template(), PIXEL).crowd(min_distance=12.0)
-    kwargs = dict(voltage=VOLTAGE, seed=3, scatter=dict(pad_fft=True))
+    kwargs = dict(voltage=VOLTAGE, seed=3, scatter=dict(**RETIRED, pad_fft=True))
     with torch.no_grad():
         whole = simulate_particles(specimen, poses, ctf, Exposure(DOSE), **kwargs)
         part = simulate_particles(
@@ -190,18 +228,18 @@ def test_the_cc_envelope_matches_the_generator_s() -> None:
             Exposure(DOSE),
             voltage=VOLTAGE,
             batch_size=N,
-            scatter=dict(pad_fft=True),
+            scatter=dict(**RETIRED, pad_fft=True),
             coherence=dict(temporal_coherence="envelope"),
             camera=dict(noise=None),
         )
-    assert torch.allclose(got.array, want, rtol=1e-5, atol=1e-5 * float(want.max()))
+    _assert_close(got.array, want, LOOSE)
 
 
 def _compare(
     reference: str,
     recipe_kwargs: dict,
     *,
-    exact: bool = True,
+    rtol: float = ROUNDING,
     specimen: Specimen | None = None,
     batch_size: int = 2,
 ) -> None:
@@ -216,33 +254,33 @@ def _compare(
             voltage=VOLTAGE,
             seed=7,
             batch_size=batch_size,
-            **{"camera": dict(noise=None), **recipe_kwargs},
+            **{"camera": dict(noise=None), "scatter": RETIRED, **recipe_kwargs},
         )
-    if exact:
-        assert torch.equal(got.array, want)
-    else:
-        assert torch.allclose(got.array, want, rtol=1e-5, atol=1e-5 * float(want.max()))
+    _assert_close(got.array, want, rtol)
 
 
 @pytest.mark.parametrize("scattering_model", ["rytov", "firstborn", "projection"])
 def test_every_wave_model_matches_the_generator(scattering_model: str) -> None:
     _compare(
         f"model_{scattering_model}",
-        dict(scatter=dict(scattering_model=scattering_model, alpha=0.1)),
+        dict(scatter=dict(**RETIRED, scattering_model=scattering_model, alpha=0.1)),
     )
 
 
 def test_the_linear_model_matches_the_generator() -> None:
-    """Exact without a focal spread; with one, the envelope is applied to the
-    real contrast rather than inside the transfer function, the same product."""
+    """To rounding without a focal spread; with one, the envelope is applied to
+    the real contrast rather than inside the transfer function, the same product."""
     _compare(
         "linear_coherent",
-        dict(scatter=dict(scattering_model="ctf", alpha=0.1), coherence=dict(cc=None)),
+        dict(
+            scatter=dict(**RETIRED, scattering_model="ctf", alpha=0.1),
+            coherence=dict(cc=None),
+        ),
     )
     _compare(
         "linear_cc",
-        dict(scatter=dict(scattering_model="ctf", alpha=0.1)),
-        exact=False,
+        dict(scatter=dict(**RETIRED, scattering_model="ctf", alpha=0.1)),
+        rtol=LOOSE,
     )
 
 
@@ -258,7 +296,7 @@ def test_per_image_settings_reach_their_own_images() -> None:
     anisomag = torch.tensor([[1.01, 0.002], [0.0, 0.99]]).expand(N, 2, 2).clone()
     anisomag[2] = torch.tensor([[0.99, 0.0], [0.003, 1.02]])
     specimen = Specimen(_template(), PIXEL)
-    common = dict(voltage=VOLTAGE, scatter=dict(pad_fft=True))
+    common = dict(voltage=VOLTAGE, scatter=dict(**RETIRED, pad_fft=True))
     with torch.no_grad():
         batched = simulate_particles(
             specimen,
@@ -294,7 +332,7 @@ def test_material_absorption_and_aperture_match_the_generator() -> None:
     propagation = dict(absorption_model="inelastic_mfp", inelastic_mfp_specimen=2460.0)
     _compare(
         "material_absorption",
-        dict(scatter=dict(objective_aperture=12.0, **propagation)),
+        dict(scatter=dict(**RETIRED, objective_aperture=12.0, **propagation)),
         specimen=Specimen(_template(), PIXEL).solvate(icemaker=icemaker),
     )
 
@@ -313,8 +351,10 @@ def test_the_dry_specimen_is_the_generator_s_clean_reference() -> None:
         Specimen(_template(), PIXEL).crowd(min_distance=12.0).solvate(icemaker=icemaker)
     )
     with torch.no_grad():
-        dry = specimen.dry().scatter(poses[:2], voltage=VOLTAGE, seed=7, pad_fft=True)
-    assert torch.equal(dry.pixels(), _reference("dry_clean"))
+        dry = specimen.dry().scatter(
+            poses[:2], voltage=VOLTAGE, seed=7, pad_fft=True, **RETIRED
+        )
+    _assert_close(dry.pixels(), _reference("dry_clean"), LOOSE)
 
 
 def _atoms() -> tuple[torch.Tensor, torch.Tensor]:
@@ -374,3 +414,40 @@ def test_poses_and_ctf_draw_from_their_own_seed() -> None:
     assert all(torch.equal(ctf.params[k], same.params[k]) for k in ctf.params)
     differs = CTF.sample(4, defocus=[10000.0, 20000.0], seed=1)
     assert not torch.equal(ctf.params["dfu"], differs.params["dfu"])
+
+
+@pytest.mark.parametrize("backend", ["legacy", "torch_ctf"])
+@pytest.mark.parametrize("defocus", [5000.0, 15000.0])
+def test_linear_ctf_model_has_the_physical_contrast_sign(backend, defocus):
+    """A weak object images with the same contrast under ``"ctf"`` as under projection.
+
+    The linear model's transfer function is ``Re[exp(-i chi')]`` with the
+    amplitude-contrast offset folded in, which is the NEGATIVE of the weak-phase
+    CTF; until 2026-10-25 nothing negated it, so every ``"ctf"`` image was the
+    exact negative of the physical one (correlation -1.0000 against projection,
+    first Born and Rytov) and a reconstruction under it came out as ``-V``.
+    """
+    n = 48
+    z, y, x = torch.meshgrid(*[torch.arange(n) - n / 2] * 3, indexing="ij")
+    V = 2.0 * torch.exp(-(x**2 + y**2 + z**2) / (2 * 3.0**2))
+    ids = torch.zeros(1, dtype=torch.long)
+    poses = Poses(torch.tensor([[1.0, 0, 0, 0]]), torch.zeros(1, 2), ids)
+    ctf = CTF(
+        {
+            "dfu": torch.tensor([defocus]),
+            "dfv": torch.tensor([defocus]),
+            "dfang": torch.tensor([0.0]),
+            "cs": torch.tensor([2.7e7]),
+        },
+        ids=ids,
+    )
+    images = {}
+    for model in ("projection", "ctf"):
+        wave = Specimen(V, voxel_size=1.0).scatter(
+            poses, voltage=VOLTAGE, scattering_model=model, alpha=0.1
+        )
+        image = wave.apply_ctf(ctf, backend=backend).intensity(cc=None).pixels()
+        a = image[0].double()
+        images[model] = a - a.mean()
+    p, c = images["projection"], images["ctf"]
+    assert float((p * c).sum() / (p.norm() * c.norm())) > 0.999

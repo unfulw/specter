@@ -1,23 +1,27 @@
 """
 Plotting helpers: volumes, slices, particle stacks, radial distributions
-and FSC curves with their resolution readouts.
+and FSC curves. The FSC readouts they plot are computed in `specter.fsc`.
 """
 
 from __future__ import annotations
 
-import re
-from pathlib import Path
 from typing import Any
 
 import matplotlib.axes
 import matplotlib.figure
 import matplotlib.pyplot as plt
 import torch
-from PIL import Image as PILImage
 
 from .arrays import radial_profile_2d, radial_symmetrize
 from .coords import radial_distribution_function
-from .fft import fourier_shell_correlation
+from .fsc import (  # noqa: F401 - re-exported, the readouts the FSC plots draw
+    HALFMAP_FSC_THRESHOLD,
+    MAP_TO_MODEL_FSC_THRESHOLD,
+    FSCCurve,
+    fsc_curve,
+    fsc_resolution,
+    resolution_between,
+)
 
 # seaborn's "deep" categorical palette, hardcoded to avoid a seaborn dependency
 # for two matplotlib-only plotting helpers.
@@ -96,147 +100,60 @@ def plot3d(
     return fig
 
 
-try:
-    import lightning as L
-    from IPython.display import display
+class VolumeMonitorCallback:
+    """
+    Plots the reconstructed volume every N training steps, in a notebook.
 
-    class VolumeMonitorCallback(L.Callback):
-        """Lightning callback that plots the reconstructed volume every N training steps."""
+    A training callback for `Ghostbuster.run`/`test_run` (``callbacks=``).
+    It runs on rank 0 only, and redraws one figure in place through
+    IPython's ``display``.
+    """
 
-        def __init__(self, every_n_steps: int = 100):
-            self.every_n_steps = every_n_steps
-            self._display_handle = None
+    def __init__(self, every_n_steps: int = 100):
+        self.every_n_steps = every_n_steps
+        self._display_handle: Any = None
 
-        def _plot_volume(self, pl_module: L.LightningModule, title: str) -> None:
-            volume = pl_module.V.data.detach().cpu().float()
-            fig, axes = plt.subplots(
-                1, 3, dpi=200, constrained_layout=True, figsize=(8, 3.6)
-            )
-            for i, ax in enumerate(axes.ravel()):
-                im = ax.imshow(volume.sum(i), cmap="bone")
-                ax.set(xticks=[], yticks=[], title=f"projection along axis {i}")
-                fig.colorbar(im, ax=ax, location="bottom")
-            plt.suptitle(title, fontsize=15)
-            if self._display_handle is None:
-                self._display_handle = display(fig, display_id=True)
-            else:
-                self._display_handle.update(fig)
-            plt.close(fig)
+    def _plot_volume(self, model: Any, title: str) -> None:
+        from IPython.display import display
 
-        def on_train_batch_end(
-            self,
-            trainer: L.Trainer,
-            pl_module: L.LightningModule,
-            outputs: Any,
-            batch: Any,
-            batch_idx: int,
-        ) -> None:
-            # Rank-0-only under multi-GPU (DDP): pl_module.V is already
-            # identical across replicas (DDP gradient all-reduce every
-            # step), so every rank would otherwise plot/display redundantly.
-            if not trainer.is_global_zero:
-                return
-            if trainer.global_step % self.every_n_steps != 0:
-                return
-            total = (
-                trainer.max_steps
-                if trainer.max_steps > 0
-                else trainer.estimated_stepping_batches
-            )
-            self._plot_volume(pl_module, title=f"Step {trainer.global_step} / {total}")
+        volume = model.V.data.detach().cpu().float()
+        fig, axes = plt.subplots(
+            1, 3, dpi=200, constrained_layout=True, figsize=(8, 3.6)
+        )
+        for i, ax in enumerate(axes.ravel()):
+            im = ax.imshow(volume.sum(i), cmap="bone")
+            ax.set(xticks=[], yticks=[], title=f"projection along axis {i}")
+            fig.colorbar(im, ax=ax, location="bottom")
+        plt.suptitle(title, fontsize=15)
+        if self._display_handle is None:
+            self._display_handle = display(fig, display_id=True)
+        else:
+            self._display_handle.update(fig)
+        plt.close(fig)
 
-        def on_train_batch_start(
-            self,
-            trainer: L.Trainer,
-            pl_module: L.LightningModule,
-            batch: Any,
-            batch_idx: int,
-        ) -> None:
-            if not trainer.is_global_zero:
-                return
-            # Plot after the previous epoch's symmetry has been applied
-            if batch_idx == 0 and trainer.current_epoch > 0:
-                total = (
-                    trainer.max_steps
-                    if trainer.max_steps > 0
-                    else trainer.estimated_stepping_batches
-                )
-                self._plot_volume(
-                    pl_module,
-                    title=f"Epoch {trainer.current_epoch} (Step {trainer.global_step} / {total})",
-                )
+    def on_train_batch_end(self, model: Any, batch: Any, batch_idx: int) -> None:
+        if model.global_step % self.every_n_steps != 0:
+            return
+        self._plot_volume(
+            model, title=f"Step {model.global_step} / {model.n_training_steps()}"
+        )
 
-        def on_train_end(
-            self, trainer: L.Trainer, pl_module: L.LightningModule
-        ) -> None:
-            if not trainer.is_global_zero:
-                return
-            # Plot the final epoch after symmetry
-            total = (
-                trainer.max_steps
-                if trainer.max_steps > 0
-                else trainer.estimated_stepping_batches
-            )
+    def on_train_batch_start(self, model: Any, batch: Any, batch_idx: int) -> None:
+        # Plot after the previous epoch's symmetry has been applied
+        if batch_idx == 0 and model.current_epoch > 0:
             self._plot_volume(
-                pl_module,
-                title=f"Epoch {trainer.current_epoch + 1} (Step {trainer.global_step} / {total})",
+                model,
+                title=f"Epoch {model.current_epoch} "
+                f"(Step {model.global_step} / {model.n_training_steps()})",
             )
 
-except ImportError:
-    pass
-
-
-def plot_slices(
-    volume: torch.Tensor,
-    start_idx: int = 0,
-    end_idx: int | None = None,
-    axis: int = 0,
-    ylabel: str | None = None,
-    vmin: float | None = None,
-    vmax: float | None = None,
-) -> None:
-    """
-    Plot slices of a 3D volume along a specified axis.
-
-    Parameters
-    ----------
-    volume : torch.Tensor
-        3D volume tensor.
-    start_idx : int, optional
-        Starting slice index. Default 0.
-    end_idx : int or None, optional
-        Ending slice index. If None, computed from nslices.
-    axis : int, optional
-        Axis along which to slice (0, 1, or 2). Default 0.
-    ylabel : str or None, optional
-        Label for the y-axis of the first subplot.
-    vmin : float or None, optional
-        Minimum value for colormap.
-    vmax : float or None, optional
-        Maximum value for colormap.
-    """
-    nslices = 5
-    sh = volume.shape
-    if end_idx is None:
-        end_idx = sh[axis] - 1
-    indices = torch.linspace(start_idx, end_idx, nslices).type(torch.int)
-
-    fig, axes = plt.subplots(1, 5, dpi=200, figsize=(8, 2.5), constrained_layout=True)
-    for ax, i in zip(axes.ravel(), indices):
-        ax.set(xticks=[], yticks=[])
-        if axis == 0:
-            im = ax.imshow(volume[i, :, :], vmin=vmin, vmax=vmax)
-        elif axis == 1:
-            im = ax.imshow(volume[:, i, :], vmin=vmin, vmax=vmax)
-        elif axis == 2:
-            im = ax.imshow(volume[:, :, i], vmin=vmin, vmax=vmax)
-        ax.set_title(f"Slice {i}")
-        fig.colorbar(im, ax=ax, location="bottom")
-
-    if ylabel is not None:
-        axes[0].set_ylabel(ylabel)
-    plt.suptitle(f"Slices along axis {axis}")
-    plt.show()
+    def on_train_end(self, model: Any) -> None:
+        # Plot the final epoch after symmetry
+        self._plot_volume(
+            model,
+            title=f"Epoch {model.current_epoch + 1} "
+            f"(Step {model.global_step} / {model.n_training_steps()})",
+        )
 
 
 def plot_rdf(
@@ -326,6 +243,9 @@ def plot_particle_stack(
         Defocus values in Å, shape (N,). Default is None.
     max_images : int, optional
         Maximum number of images to display. Default is 5.
+    fftmax : float or None, optional
+        Upper limit of the FFT-magnitude colour scale, also applied as the
+        top y-limit of the first radial-profile panel. Default None (autoscale).
     """
     n = min(len(images), max_images)
     images = images[:n]
@@ -416,108 +336,81 @@ def plot_particle_stack(
     plt.show()
 
 
-#: Gold-standard half-map FSC threshold (two independent half-set reconstructions;
-#: Rosenthal & Henderson 2003).
-HALFMAP_FSC_THRESHOLD = 0.143
-#: Map-to-model FSC threshold (a reconstruction against a known reference): the
-#: correlation with a perfect reference that a half-map FSC of 0.143 corresponds
-#: to (Rosenthal & Henderson 2003).
-MAP_TO_MODEL_FSC_THRESHOLD = 0.5
-
-
-def fsc_resolution(
-    k: torch.Tensor,
-    fsc: torch.Tensor,
-    threshold: float,
-    k_max: float | None = None,
-) -> str:
-    """
-    Resolution at the first FSC threshold crossing, linearly interpolated.
-
-    The *first* crossing, as RELION and CryoSPARC report it. A masked FSC
-    rises again toward Nyquist when both maps share the mask, because the
-    mask correlates their noise; reading the last crossing then reports that
-    artefact as resolution (1.79 A against a true ~1.91 A on EMPIAR-13203).
-
-    Parameters
-    ----------
-    k : torch.Tensor
-        Spatial frequencies (1/Å), one per shell.
-    fsc : torch.Tensor
-        FSC value per shell, same length as ``k``.
-    threshold : float
-        Crossing to interpolate -- `HALFMAP_FSC_THRESHOLD` for two half-sets,
-        `MAP_TO_MODEL_FSC_THRESHOLD` against a known reference.
-    k_max : float, optional
-        Ignore shells above this frequency (pass the Nyquist frequency to stop
-        a crossing in the aliased tail from being reported as a resolution).
-
-    Returns
-    -------
-    str
-        Resolution formatted as ``"1.397 Å"``, or ``">Nyquist"`` when the FSC
-        never crosses the threshold.
-
-    References
-    ----------
-    .. [1] Rosenthal, P. B., & Henderson, R. (2003). Optimal determination of
-       particle orientation, absolute hand, and contrast loss in
-       single-particle electron cryomicroscopy. *Journal of Molecular
-       Biology*, 333(4), 721–745. https://doi.org/10.1016/j.jmb.2003.07.013
-    """
-    kf = k.cpu().float()
-    ff = fsc.cpu().float()
-    for i in range(len(ff) - 1):
-        if k_max is not None and kf[i] > k_max:
-            break
-        if ff[i] >= threshold > ff[i + 1]:
-            t = (threshold - ff[i]) / (ff[i + 1] - ff[i])
-            k_cross = kf[i] + t * (kf[i + 1] - kf[i])
-            return f"{1.0 / k_cross.item():.3f} Å"
-    return ">Nyquist"
-
-
-def resolution_between(
-    volume_a: torch.Tensor,
-    volume_b: torch.Tensor,
+def plot_fsc_curves(
+    curves: list[FSCCurve],
+    labels: list[str],
     voxel_size: float,
     threshold: float,
-    mask: torch.Tensor | None = None,
-) -> str:
+    title: str,
+) -> matplotlib.figure.Figure:
     """
-    Resolution at an FSC threshold between two volumes, optionally masked.
-
-    The numeric counterpart to `plot_map_to_model_fsc`/`plot_halfmap_fsc`,
-    for callers that want to record a resolution rather than draw one. Those
-    two return only the *unmasked* resolution even when given a mask, so a
-    masked figure and a masked number cannot come from the same call.
+    Draw FSC curves, a dashed masked curve beside each that has one.
 
     Parameters
     ----------
-    volume_a, volume_b : torch.Tensor
-        Volumes to correlate, shape ``(Z, Y, X)``. Two half-sets for a
-        gold-standard resolution, or a reconstruction and its reference for
-        map-to-model.
+    curves : list of FSCCurve
+        From `fsc_curve`.
+    labels : list of str
+        One per curve; each legend entry adds the curve's resolution.
     voxel_size : float
-        Voxel size in Å.
+        Voxel size in Å, which sets the Nyquist frequency the axis ends at.
     threshold : float
-        `HALFMAP_FSC_THRESHOLD` for two half-sets, `MAP_TO_MODEL_FSC_THRESHOLD`
-        against a known reference.
-    mask : torch.Tensor, optional
-        Applied to both volumes before correlation. None correlates them as-is.
+        Drawn as a dotted line.
+    title : str
+        The axes' title.
 
     Returns
     -------
-    str
-        Resolution formatted as ``"1.397 Å"``, or ``">Nyquist"``.
+    matplotlib.figure.Figure
+        The caller closes it.
     """
-    a = volume_a.detach().cpu().float()
-    b = volume_b.detach().cpu().float()
-    if mask is not None:
-        m = mask.detach().cpu().float()
-        a, b = a * m, b * m
-    k, fsc = fourier_shell_correlation(a, b, pixel_size=voxel_size)
-    return fsc_resolution(k, fsc, threshold, k_max=1.0 / (2.0 * voxel_size))
+    nyquist = 1.0 / (2.0 * voxel_size)
+    palette = _deep_palette(max(len(curves), 1))
+    fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
+    for color, curve, label in zip(palette, curves, labels):
+        k = curve.k.cpu()
+        ax.plot(
+            k,
+            curve.fsc.cpu(),
+            color=color,
+            ls="-",
+            lw=1.8,
+            label=f"{label} ({curve.resolution})",
+        )
+        if curve.fsc_masked is not None:
+            ax.plot(
+                k,
+                curve.fsc_masked.cpu(),
+                color=color,
+                ls="--",
+                lw=1.8,
+                label=f"{label} masked ({curve.resolution_masked})",
+            )
+    ax.axhline(threshold, color="#888888", ls=":", lw=1.0, zorder=0)
+
+    # X-axis: evenly spaced frequency ticks from 0 to Nyquist, labelled in Å
+    tick_k = torch.linspace(0, nyquist, 6).tolist()
+    tick_labels = ["∞"] + [f"{1.0 / k:.2f}" for k in tick_k[1:]]
+    ax.set(
+        xticks=tick_k,
+        xticklabels=tick_labels,
+        xlabel="resolution (Å)",
+        title=title,
+        ylim=[-0.05, 1.05],
+        xlim=[0, nyquist],
+    )
+    ax.grid(True, alpha=0.25, linewidth=0.6)
+    ax.legend(frameon=True, fontsize=8, loc="upper right", framealpha=0.8)
+    _despine(ax, offset=6)
+    fig.tight_layout()
+    return fig
+
+
+def _volume_list(volumes: torch.Tensor | list[torch.Tensor]) -> list[torch.Tensor]:
+    """A ``(B, Z, Y, X)`` batch or a list of ``(Z, Y, X)`` volumes, as a list."""
+    if isinstance(volumes, torch.Tensor):
+        return list(volumes) if volumes.ndim == 4 else [volumes]
+    return list(volumes)
 
 
 def plot_map_to_model_fsc(
@@ -550,7 +443,7 @@ def plot_map_to_model_fsc(
         (masked) FSC is computed for each volume by multiplying both the input
         and the reference with the mask before correlation.
     labels : list of str, optional
-        One label per volume. Defaults to ``["volume 0", "volume 1", ...]``.
+        One label per volume. Defaults to ``["vol 0", "vol 1", ...]``.
     show : bool, optional
         Whether to display the figure immediately. Set ``False`` to get the
         figure object back (e.g. for saving to disk). Default is True.
@@ -569,72 +462,16 @@ def plot_map_to_model_fsc(
        single-particle electron cryomicroscopy. *Journal of Molecular
        Biology*, 333(4), 721–745. https://doi.org/10.1016/j.jmb.2003.07.013
     """
-    # Normalise to a flat list of (Z, Y, X) tensors
-    if isinstance(volumes, torch.Tensor):
-        volume_list: list[torch.Tensor] = (
-            list(volumes) if volumes.ndim == 4 else [volumes]
-        )
-    else:
-        volume_list = list(volumes)
-
-    n_volumes = len(volume_list)
+    volume_list = _volume_list(volumes)
     if labels is None:
-        labels = [f"vol {i}" for i in range(n_volumes)]
-
-    nyquist = 1.0 / (2.0 * voxel_size)
-
-    palette = _deep_palette(max(n_volumes, 1))
-
-    fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
-
-    for i, (volume, label) in enumerate(zip(volume_list, labels)):
-        color = palette[i]
-        volume_f = volume.float()
-        ref_f = reference.float()
-
-        k, fsc = fourier_shell_correlation(volume_f, ref_f, pixel_size=voxel_size)
-        ax.plot(
-            k.cpu(),
-            fsc.cpu(),
-            color=color,
-            ls="-",
-            lw=1.8,
-            label=f"{label} ({fsc_resolution(k, fsc, MAP_TO_MODEL_FSC_THRESHOLD, k_max=nyquist)})",
-        )
-
-        if mask is not None:
-            m = mask.float()
-            k_m, fsc_m = fourier_shell_correlation(
-                volume_f * m, ref_f * m, pixel_size=voxel_size
-            )
-            ax.plot(
-                k_m.cpu(),
-                fsc_m.cpu(),
-                color=color,
-                ls="--",
-                lw=1.8,
-                label=f"{label} masked ({fsc_resolution(k_m, fsc_m, MAP_TO_MODEL_FSC_THRESHOLD, k_max=nyquist)})",
-            )
-
-    # FSC = 0.5 criterion line
-    ax.axhline(0.5, color="#888888", ls=":", lw=1.0, zorder=0)
-
-    # X-axis: evenly spaced frequency ticks from 0 to Nyquist, labelled in Å
-    tick_k = torch.linspace(0, nyquist, 6).tolist()
-    tick_labels = ["∞"] + [f"{1.0 / k:.2f}" for k in tick_k[1:]]
-
-    ax.set(
-        xticks=tick_k,
-        xticklabels=tick_labels,
-        xlabel="resolution (Å)",
-        title="Map-to-model FSCs",
-        ylim=[-0.05, 1.05],
-        xlim=[0, nyquist],
+        labels = [f"vol {i}" for i in range(len(volume_list))]
+    curves = [
+        fsc_curve(v, reference, voxel_size, MAP_TO_MODEL_FSC_THRESHOLD, mask)
+        for v in volume_list
+    ]
+    fig = plot_fsc_curves(
+        curves, labels, voxel_size, MAP_TO_MODEL_FSC_THRESHOLD, "Map-to-model FSCs"
     )
-    ax.grid(True, alpha=0.25, linewidth=0.6)
-    ax.legend(frameon=True, fontsize=8, loc="upper right", framealpha=0.8)
-    _despine(ax, offset=6)
-    fig.tight_layout()
     if show:
         plt.show()
         plt.close(fig)
@@ -688,7 +525,8 @@ def plot_halfmap_fsc(
     resolutions : list of str
         Unmasked resolution at the FSC=0.143 crossing for each volume pair,
         e.g. ``"3.201 Å"`` or ``">Nyquist"`` if the curve never drops below
-        0.143 within the Nyquist limit. Same order as ``labels``.
+        0.143 within the Nyquist limit. Same order as ``labels``. For the
+        masked resolutions as well, use `fsc_curve`.
 
     Raises
     ------
@@ -702,356 +540,25 @@ def plot_halfmap_fsc(
        single-particle electron cryomicroscopy. *Journal of Molecular
        Biology*, 333(4), 721–745. https://doi.org/10.1016/j.jmb.2003.07.013
     """
-    # Normalise to flat lists of (Z, Y, X) tensors
-    if isinstance(volumes_A, torch.Tensor):
-        volume_list_A: list[torch.Tensor] = (
-            list(volumes_A) if volumes_A.ndim == 4 else [volumes_A]
-        )
-    else:
-        volume_list_A = list(volumes_A)
-
-    if isinstance(volumes_B, torch.Tensor):
-        volume_list_B: list[torch.Tensor] = (
-            list(volumes_B) if volumes_B.ndim == 4 else [volumes_B]
-        )
-    else:
-        volume_list_B = list(volumes_B)
-
-    # Check that the number of volumes matches
+    volume_list_A = _volume_list(volumes_A)
+    volume_list_B = _volume_list(volumes_B)
     if len(volume_list_A) != len(volume_list_B):
         raise ValueError(
             f"Number of volumes in volumes_A ({len(volume_list_A)}) must match "
             f"the number in volumes_B ({len(volume_list_B)})"
         )
-
-    n_volumes = len(volume_list_A)
     if labels is None:
-        labels = [f"pair {i}" for i in range(n_volumes)]
-
-    nyquist = 1.0 / (2.0 * voxel_size)
-
-    palette = _deep_palette(max(n_volumes, 1))
-
-    fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
-    resolutions: list[str] = []
-
-    for i, (volume_a, volume_b, label) in enumerate(
-        zip(volume_list_A, volume_list_B, labels)
-    ):
-        color = palette[i]
-        volume_a_f = volume_a.float()
-        volume_b_f = volume_b.float()
-
-        k, fsc = fourier_shell_correlation(
-            volume_a_f, volume_b_f, pixel_size=voxel_size
-        )
-        resolution = fsc_resolution(k, fsc, HALFMAP_FSC_THRESHOLD, k_max=nyquist)
-        resolutions.append(resolution)
-        ax.plot(
-            k.cpu(),
-            fsc.cpu(),
-            color=color,
-            ls="-",
-            lw=1.8,
-            label=f"{label} ({resolution})",
-        )
-
-        if mask is not None:
-            # A reconstructor's fsc_mask is a registered buffer on the GPU,
-            # while half-maps read back from disk are on the CPU.
-            m = mask.detach().to(volume_a_f.device).float()
-            k_m, fsc_m = fourier_shell_correlation(
-                volume_a_f * m, volume_b_f * m, pixel_size=voxel_size
-            )
-            ax.plot(
-                k_m.cpu(),
-                fsc_m.cpu(),
-                color=color,
-                ls="--",
-                lw=1.8,
-                label=f"{label} masked ({fsc_resolution(k_m, fsc_m, HALFMAP_FSC_THRESHOLD, k_max=nyquist)})",
-            )
-
-    # FSC = 0.143 criterion line
-    ax.axhline(0.143, color="#888888", ls=":", lw=1.0, zorder=0)
-
-    # X-axis: evenly spaced frequency ticks from 0 to Nyquist, labelled in Å
-    tick_k = torch.linspace(0, nyquist, 6).tolist()
-    tick_labels = ["∞"] + [f"{1.0 / k:.2f}" for k in tick_k[1:]]
-
-    ax.set(
-        xticks=tick_k,
-        xticklabels=tick_labels,
-        xlabel="resolution (Å)",
-        title="Half-map FSCs",
-        ylim=[-0.05, 1.05],
-        xlim=[0, nyquist],
+        labels = [f"pair {i}" for i in range(len(volume_list_A))]
+    curves = [
+        fsc_curve(a, b, voxel_size, HALFMAP_FSC_THRESHOLD, mask)
+        for a, b in zip(volume_list_A, volume_list_B)
+    ]
+    fig = plot_fsc_curves(
+        curves, labels, voxel_size, HALFMAP_FSC_THRESHOLD, "Half-map FSCs"
     )
-    ax.grid(True, alpha=0.25, linewidth=0.6)
-    ax.legend(frameon=True, fontsize=8, loc="upper right", framealpha=0.8)
-    _despine(ax, offset=6)
-    fig.tight_layout()
+    resolutions = [c.resolution for c in curves]
     if show:
         plt.show()
         plt.close(fig)
         return None, resolutions
     return fig, resolutions
-
-
-def _extract_epoch_number(filename: str) -> int | None:
-    """
-    Extract epoch number from FSC or volume PNG filename.
-
-    Parameters
-    ----------
-    filename : str
-        Filename like "fsc_001_B.png" or "volume_042_A.png"
-
-    Returns
-    -------
-    int or None
-        Epoch number if matched, None otherwise.
-    """
-    match = re.search(r"(?:fsc|volume)_(\d+)(?:_[A-Z])?", filename)
-    return int(match.group(1)) if match else None
-
-
-def _discover_fsc_images(
-    job_dir: str | Path, suffix: str | None = None
-) -> list[tuple[int, Path]]:
-    """
-    Find FSC PNG files in job_dir/epochs/, sorted by epoch number.
-
-    Parameters
-    ----------
-    job_dir : str or Path
-        Job folder path.
-    suffix : str or None
-        If specified, only return files matching this suffix (e.g., "A" for fsc_001_A.png).
-
-    Returns
-    -------
-    list of (epoch_number, Path) tuples
-        Sorted by epoch number ascending.
-
-    Raises
-    ------
-    FileNotFoundError
-        If job_dir/epochs/ does not exist.
-    """
-    job_dir = Path(job_dir)
-    epochs_dir = job_dir / "epochs"
-
-    if not epochs_dir.exists():
-        raise FileNotFoundError(f"Epochs directory not found: {epochs_dir}")
-
-    # Find matching FSC files
-    pattern = f"fsc_*_{suffix}.png" if suffix else "fsc_*.png"
-    fsc_files = []
-    for fsc_file in sorted(epochs_dir.glob(pattern)):
-        epoch = _extract_epoch_number(fsc_file.name)
-        if epoch is not None:
-            fsc_files.append((epoch, fsc_file))
-
-    # Sort by epoch number
-    fsc_files.sort(key=lambda x: x[0])
-    return fsc_files
-
-
-def _discover_volume_images(job_dir: str | Path) -> list[tuple[int, Path]]:
-    """
-    Find volume PNG files in job_dir/epochs/, sorted by epoch number.
-
-    Parameters
-    ----------
-    job_dir : str or Path
-        Job folder path.
-
-    Returns
-    -------
-    list of (epoch_number, Path) tuples
-        Sorted by epoch number ascending.
-
-    Raises
-    ------
-    FileNotFoundError
-        If job_dir/epochs/ does not exist.
-    """
-    job_dir = Path(job_dir)
-    epochs_dir = job_dir / "epochs"
-
-    if not epochs_dir.exists():
-        raise FileNotFoundError(f"Epochs directory not found: {epochs_dir}")
-
-    # Find volume files
-    volume_files = []
-    for volume_file in sorted(epochs_dir.glob("volume_*.png")):
-        epoch = _extract_epoch_number(volume_file.name)
-        if epoch is not None:
-            volume_files.append((epoch, volume_file))
-
-    # Sort by epoch number
-    volume_files.sort(key=lambda x: x[0])
-    return volume_files
-
-
-try:
-    import ipywidgets as widgets
-    from IPython.display import display, Markdown
-
-    def visualize_job_epochs(
-        job_dir: str | Path,
-        suffix: str | None = None,
-        image_width: int = 8,
-    ) -> None:
-        """
-        Display FSC and volume images side-by-side with synchronized epoch slider.
-
-        Interactive Jupyter visualization of reconstruction progress. FSC and volume
-        PNG images are displayed for each epoch with a synchronized slider control.
-        Requires ipywidgets to be installed.
-
-        Parameters
-        ----------
-        job_dir : str or Path
-            Path to the job folder (e.g., "~/empiar-10202/reconstructions/J002").
-        suffix : str, optional
-            Filter FSC images by suffix (e.g., "A" shows only fsc_001A.png).
-            If None, all FSC images are shown.
-        image_width : int, optional
-            Display width of each image in inches. Default is 8.
-
-        Raises
-        ------
-        FileNotFoundError
-            If job_dir/epochs/ does not exist.
-        ValueError
-            If no FSC or volume images are found.
-
-        Examples
-        --------
-        >>> visualize_job_epochs("~/empiar-10202/reconstructions/J002")
-        >>> visualize_job_epochs("~/empiar-10202/reconstructions/J002", suffix="A")
-        """
-        job_dir = Path(job_dir).expanduser()
-
-        # Discover images
-        try:
-            fsc_files = _discover_fsc_images(job_dir, suffix=suffix)
-        except FileNotFoundError as e:
-            raise FileNotFoundError(str(e)) from e
-
-        try:
-            volume_files = _discover_volume_images(job_dir)
-        except FileNotFoundError as e:
-            raise FileNotFoundError(str(e)) from e
-
-        if not fsc_files:
-            suffix_str = f" with suffix '{suffix}'" if suffix else ""
-            raise ValueError(f"No FSC images found{suffix_str} in {job_dir / 'epochs'}")
-        if not volume_files:
-            raise ValueError(f"No volume images found in {job_dir / 'epochs'}")
-
-        # Create epoch lists (use max range, show N/A for missing)
-        fsc_epochs = {epoch: path for epoch, path in fsc_files}
-        volume_epochs = {epoch: path for epoch, path in volume_files}
-        all_epochs = sorted(set(fsc_epochs.keys()) | set(volume_epochs.keys()))
-
-        # Create matplotlib figures for display
-        fig_fsc, ax_fsc = plt.subplots(
-            figsize=(image_width, image_width * 0.75), dpi=100
-        )
-        fig_volume, ax_volume = plt.subplots(
-            figsize=(image_width, image_width * 0.75), dpi=100
-        )
-        plt.close(fig_fsc)
-        plt.close(fig_volume)
-
-        # Create output widgets
-        output_fsc = widgets.Output()
-        output_volume = widgets.Output()
-
-        def update_display(epoch_idx: int) -> None:
-            """Update both images for the selected epoch index."""
-            epoch = all_epochs[epoch_idx]
-
-            output_fsc.clear_output(wait=True)
-            output_volume.clear_output(wait=True)
-
-            with output_fsc:
-                if epoch in fsc_epochs:
-                    img_fsc = PILImage.open(fsc_epochs[epoch])
-                    ax_fsc.clear()
-                    ax_fsc.imshow(img_fsc)
-                    ax_fsc.set_title(f"FSC Epoch {epoch}")
-                    ax_fsc.axis("off")
-                    fig_fsc.tight_layout()
-                    display(fig_fsc)
-                else:
-                    display(Markdown(f"**FSC**: No image for epoch {epoch}"))
-
-            with output_volume:
-                if epoch in volume_epochs:
-                    img_volume = PILImage.open(volume_epochs[epoch])
-                    ax_volume.clear()
-                    ax_volume.imshow(img_volume)
-                    ax_volume.set_title(f"Volume Epoch {epoch}")
-                    ax_volume.axis("off")
-                    fig_volume.tight_layout()
-                    display(fig_volume)
-                else:
-                    display(Markdown(f"**Volume**: No image for epoch {epoch}"))
-
-        # Create slider
-        slider = widgets.IntSlider(
-            value=0,
-            min=0,
-            max=len(all_epochs) - 1,
-            step=1,
-            description="Epoch:",
-            continuous_update=False,
-        )
-
-        # Update on slider change
-        def on_slider_change(change: dict) -> None:
-            update_display(change["new"])
-
-        slider.observe(on_slider_change, names="value")
-
-        # Create navigation buttons
-        btn_prev = widgets.Button(description="◀", layout=widgets.Layout(width="50px"))
-        btn_next = widgets.Button(description="▶", layout=widgets.Layout(width="50px"))
-
-        def on_prev_clicked(btn: widgets.Button) -> None:
-            if slider.value > 0:
-                slider.value -= 1
-
-        def on_next_clicked(btn: widgets.Button) -> None:
-            if slider.value < len(all_epochs) - 1:
-                slider.value += 1
-
-        btn_prev.on_click(on_prev_clicked)
-        btn_next.on_click(on_next_clicked)
-
-        # Layout: title, images side-by-side, slider with buttons
-        header = widgets.HTML(f"<h3>Job: {job_dir.name}</h3>")
-        images_hbox = widgets.HBox([output_fsc, output_volume])
-        slider_hbox = widgets.HBox([btn_prev, slider, btn_next])
-
-        vbox = widgets.VBox([header, images_hbox, slider_hbox])
-
-        # Initial display
-        update_display(0)
-        display(vbox)
-
-except ImportError:
-
-    def visualize_job_epochs(
-        job_dir: str | Path,
-        suffix: str | None = None,
-        image_width: int = 8,
-    ) -> None:
-        raise ImportError(
-            "visualize_job_epochs() requires ipywidgets. "
-            "Install with: pip install ipywidgets"
-        )

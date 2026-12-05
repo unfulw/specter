@@ -77,10 +77,11 @@ from specter.match import (
     twin_test,
     water_ring_excess,
 )
-from specter.match._metadata import recorded_box, rescale_metadata
+from specter.match import recorded_box, rescale_metadata
 from specter.match._report import DerivedValue, coarse_excess, ratio_text
 from specter.pdb import PDB
 
+from specter._defaults import DELTA_I_I, DELTA_V_V
 from specter.devices import parse_device, resolve_available_device
 from specter.progress import console, format_elapsed, section
 from ._common import (
@@ -405,69 +406,68 @@ def run_match(config: MatchConfig) -> MatchReport:
         if not report.pose.passed:
             render_report(report, pose_stack, exp_probe, out_dir)
             _write_matched_toml(out_dir, base, report, complete=False)
-            return report
-
-        # ---------------------------------------------------------------- 3
-        probe_base = _derive_detector_settings(
-            config,
-            report,
-            base,
-            voltage,
-            pixel_size,
-            pixel_size_p,
-            pixel_note,
-            probe_geometry,
-        )
-
-        # ---------------------------------------------------------------- 4
-        _probe_ice_and_crowding(
-            config,
-            runner,
-            base,
-            probe_base,
-            report,
-            probe_dir,
-            exp_probe,
-            diameter,
-            pixel_size_p,
-            seed,
-        )
-
-        # ---------------------------------------------------------------- 5
-        sim_a, exp_b = _compare_two_seeds(
-            config, runner, base, report, probe_dir, exp, pixel_size, seed
-        )
-
-        # ---------------------------------------------------------------- 6
-        section("Writing matched.toml and the report")
-        toml_path = _write_matched_toml(out_dir, base, report, complete=True)
-        md_path, png_path = render_report(report, sim_a, exp_b, out_dir)
-        console.print(
-            f"[green]✓[/green] {toml_path}\n[green]✓[/green] {md_path}\n[green]✓[/green] {png_path}"
-        )
-        console.print(f"[bold]{report.verdict}[/bold]")
-
-        if config.write_stack > 0:
-            section(
-                f"Simulating {config.write_stack} particles with the matched config"
+        else:
+            # ---------------------------------------------------------------- 3
+            probe_base = _derive_detector_settings(
+                config,
+                report,
+                base,
+                voltage,
+                pixel_size,
+                pixel_size_p,
+                pixel_note,
+                probe_geometry,
             )
-            # In-process, so its progress shows on the terminal.
-            _simulate_job(
-                _job(
-                    base,
-                    out_dir,
-                    "matched_particles",
-                    config.write_stack,
-                    seed + 2,
-                    device=runner.devices[0],
+
+            # ---------------------------------------------------------------- 4
+            _probe_ice_and_crowding(
+                config,
+                runner,
+                base,
+                probe_base,
+                report,
+                probe_dir,
+                exp_probe,
+                diameter,
+                pixel_size_p,
+                seed,
+            )
+
+            # ---------------------------------------------------------------- 5
+            sim_a, exp_b = _compare_two_seeds(
+                config, runner, base, report, probe_dir, exp, pixel_size, seed
+            )
+
+            # ---------------------------------------------------------------- 6
+            section("Writing matched.toml and the report")
+            toml_path = _write_matched_toml(out_dir, base, report, complete=True)
+            md_path, png_path = render_report(report, sim_a, exp_b, out_dir)
+            console.print(
+                f"[green]✓[/green] {toml_path}\n[green]✓[/green] {md_path}\n[green]✓[/green] {png_path}"
+            )
+            console.print(f"[bold]{report.verdict}[/bold]")
+
+            if config.write_stack > 0:
+                section(
+                    f"Simulating {config.write_stack} particles with the matched config"
                 )
-            )
+                # In-process, so its progress shows on the terminal.
+                _simulate_job(
+                    _job(
+                        base,
+                        out_dir,
+                        "matched_particles",
+                        config.write_stack,
+                        seed + 2,
+                        device=runner.devices[0],
+                    )
+                )
 
-        _log_to_job(out_dir, report)
-        console.print(
-            f"[dim]Done in {format_elapsed(time.perf_counter() - t_start)}[/dim]"
-        )
-        return report
+    # After the job closes: `Job.__exit__` rewrites job.json from its own
+    # record, which would drop results merged in while it was open.
+    _log_to_job(out_dir, report)
+    console.print(f"[dim]Done in {format_elapsed(time.perf_counter() - t_start)}[/dim]")
+    return report
 
 
 def _read_refinement(
@@ -800,7 +800,7 @@ def _derive_detector_settings(
             config.cc,
             "acquisition card",
             f"mm; with a {config.energy_spread:g} eV FWHM source, a "
-            f"{focal_spread_sigma(config.cc * 1e7, voltage * 1e3, config.energy_spread, 0.06e-6, 0.01e-6):.0f} A "
+            f"{focal_spread_sigma(config.cc * 1e7, voltage * 1e3, config.energy_spread, DELTA_V_V, DELTA_I_I):.0f} A "
             "focal spread, integrated over at the detector"
             if config.cc
             else "focal spread off",
@@ -1098,6 +1098,14 @@ def _write_matched_toml(
         + ".\nRun with: specter simulate particles --config matched.toml --n_particles <N>\n"
         + "\n".join(f"{d.name}: {d.value} ({d.source})" for d in report.derived)
     )
+    if base.get("ice_motion_variance") is not None:
+        # The exposure filter's decorrelation shape was measured on structured
+        # ice; on random ice it imposes a water ring (+11 % at 3.9 A on a 70S
+        # stack), so a config switched to ice_model="random" must not keep it.
+        header += (
+            f"\nice_motion_variance is calibrated for ice_model={base.get('ice_model')!r}; "
+            "with --ice_model random, pass --ice_motion_variance 0 for unmoving random ice"
+        )
     path = os.path.join(out_dir, "matched.toml")
     with open(path, "w") as fh:
         fh.write(dumps_toml(tables, header=header))

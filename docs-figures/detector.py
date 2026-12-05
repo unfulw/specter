@@ -2,7 +2,7 @@
 Generate the figures for docs/concepts/detector.md.
 
 Calls `specter.detectors`' bundled MTF/DQE(0) functions and
-`specter.microscope.Detector`'s coincidence-loss machinery directly, so
+`specter.detectors.Detector`'s coincidence-loss machinery directly, so
 the curves plotted are exactly what `specter.imaging.Image.detect` (via
 `specter.detectors.detector_mtf`) and `Detector.apply_coincidence` produce
 for a real imaging run.
@@ -24,6 +24,7 @@ import torch
 from specter.arrays import radial_profile_2d
 from specter.detectors import (
     DQE0,
+    EXCLUSION_RADIUS_PX,
     dqe0_for_detector,
     falcon3ec_300kv,
     falcon4i_200kv,
@@ -33,7 +34,7 @@ from specter.detectors import (
     k3_300kv,
     perfect_detector,
 )
-from specter.microscope import Detector
+from specter.detectors import Detector
 from specter.plots import _deep_palette
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -136,7 +137,8 @@ def figure_coincidence_loss() -> None:
     statistics themselves."""
     pixel_size = 1.0
     h = w = 96
-    coinc_radius = 2.394  # px, Falcon 4i calibration (see Detector.apply_coincidence)
+    # px, the Falcon 4i calibration (see Detector.apply_coincidence)
+    coinc_radius = EXCLUSION_RADIUS_PX["falcon4i_300kv"]
     intensity_map = torch.ones(h, w) / (h * w)
     detector = Detector(pixel_size)
 

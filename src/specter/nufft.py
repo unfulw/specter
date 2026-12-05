@@ -24,13 +24,17 @@ References
 from __future__ import annotations
 
 import contextlib
+import gc
 import math
+import sys
 import warnings
 from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
 import torch
+
+from . import logger
 
 __all__ = ["GridTransform", "adjoint_tolerance", "clear_plan_cache", "sample_transform"]
 
@@ -157,33 +161,105 @@ class GridTransform:
         return torch.exp(-2j * math.pi * (q @ self._centre)).to(self.complex_dtype)
 
 
-def clear_plan_cache() -> None:
-    """Release the NUFFT plans `sample_transform` keeps, and the device memory they hold."""
-    _PLANS.clear()
+def clear_plan_cache(device: torch.device | str | None = None) -> None:
+    """
+    Release the NUFFT plans `sample_transform` keeps, and the memory they hold.
+
+    Plans are cached per grid shape and never evicted, so a caller that
+    transforms grids of many shapes (the strips or sub-fields of a
+    tomogram) accumulates one pair per shape: about 1 GiB for a
+    128 x 512 x 500 grid in single precision, measured. A plan's memory is
+    returned when the plan object is collected, which is forced here.
+
+    Parameters
+    ----------
+    device : torch.device or str, optional
+        Release only the plans on this device, leaving those that other
+        threads use on other devices. Default every plan.
+    """
+    if device is None:
+        _PLANS.clear()
+    else:
+        dev = torch.device(device)
+        gpu = dev.type == "cuda"
+        index = (
+            (dev.index if dev.index is not None else torch.cuda.current_device())
+            if gpu
+            else None
+        )
+        # A snapshot of the keys: another thread may add a plan meanwhile.
+        for key in list(_PLANS):
+            if key[3] == gpu and key[4] == index:
+                _PLANS.pop(key, None)
+    gc.collect()
 
 
-def _plan_bytes(shape: tuple[int, ...], double: bool) -> int:
+#: Device memory one stacked plan's oversampled grids may take (see `_stack_size`).
+_STACK_BYTES = 2**30
+
+
+def _stack_size(n: int, shape: tuple[int, ...], double: bool) -> int:
+    """
+    Grids per execute for a stack of `n`: the power of two at or above it.
+
+    A power of two keeps the plans a changing stack size builds to a few per
+    shape; it is capped so that the plan's oversampled grids stay within
+    `_STACK_BYTES`, which for a volume means one at a time.
+    """
+    k = 1 << max(n - 1, 0).bit_length()
+    cap = max(1, _STACK_BYTES // _plan_bytes(shape, double))
+    return min(k, 1 << (cap.bit_length() - 1))
+
+
+def _plan_bytes(
+    shape: tuple[int, ...], double: bool, upsampfac: float = _UPSAMPFAC
+) -> int:
     """Device memory of one plan's oversampled grid."""
     n = 1
     for m in shape:
-        n *= math.ceil(_UPSAMPFAC * m)
+        n *= math.ceil(upsampfac * m)
     return n * (16 if double else 8)
 
 
 def _cached_plan(
-    kind: int, shape: tuple[int, ...], double: bool, device: torch.device, eps: float
+    kind: int,
+    shape: tuple[int, ...],
+    double: bool,
+    device: torch.device,
+    eps: float,
+    n_trans: int = 1,
+    upsampfac: float = _UPSAMPFAC,
+    gpu_method: int | None = None,
 ) -> tuple[Any, bool]:
     """
     The cached FINUFFT plan for one transform type, shape, precision and device.
 
     Returns the plan and whether it runs on the GPU. A CUDA device falls back to
-    a CPU plan, with a warning, only when cuFINUFFT cannot be loaded at all; a
-    plan that cannot be created on a working GPU is an out-of-memory error.
+    a CPU plan, with a warning, only when cuFINUFFT cannot be loaded at all. A
+    `gpu_method` the GPU refuses (for want of shared memory) is replaced by the
+    library's choice, with a logged warning; a plan that cannot be created
+    either way is an out-of-memory error.
+    `n_trans` is the number of grids a GPU plan transforms per execute, at the
+    same points; CPU plans always take one. `upsampfac` and `gpu_method`
+    (cuFINUFFT's spreading algorithm; None for the library's choice) let a
+    caller with its own measured settings share the cache.
     """
     gpu = device.type == "cuda"
     if gpu and not _cufinufft_loads():
         gpu = False
-    key = (kind, shape, double, gpu, device.index if gpu else None, eps)
+    if not gpu:
+        n_trans, gpu_method = 1, None
+    key = (
+        kind,
+        shape,
+        double,
+        gpu,
+        device.index if gpu else None,
+        eps,
+        n_trans,
+        upsampfac,
+        gpu_method,
+    )
     if key in _PLANS:
         return _PLANS[key], gpu
     dtype = "complex128" if double else "complex64"
@@ -192,7 +268,7 @@ def _cached_plan(
         isign=-1 if kind == 2 else 1,
         dtype=dtype,
         modeord=0,
-        upsampfac=_UPSAMPFAC,
+        upsampfac=upsampfac,
     )
     if not gpu:
         import finufft
@@ -203,27 +279,88 @@ def _cached_plan(
         return _PLANS[key], False
     import cufinufft
 
+    def create(method: int | None) -> Any:
+        extra = {} if method is None else {"gpu_method": method}
+        with _quiet_refused_plan_teardown():
+            try:
+                return cufinufft.Plan(
+                    kind,
+                    shape,
+                    n_trans,
+                    gpu_device_id=device.index or 0,
+                    **kwargs,
+                    **extra,
+                )
+            except RuntimeError as err:
+                message = str(err)
+            # The refused plan, held by the traceback until here, is torn
+            # down inside the quiet block.
+            gc.collect()
+        raise RuntimeError(message)
+
     for attempt in range(2):
         # cuFINUFFT allocates from the driver, not from torch's caching
         # allocator, so memory torch has cached but no longer uses is invisible
         # to it until released.
         torch.cuda.empty_cache()
         try:
-            _PLANS[key] = cufinufft.Plan(
-                kind, shape, gpu_device_id=device.index or 0, **kwargs
-            )
+            _PLANS[key] = create(gpu_method)
             return _PLANS[key], True
         except RuntimeError as err:
+            if gpu_method is not None:
+                # A pinned spreading method is refused, with the same error as
+                # a failed allocation, when its kernel's working set exceeds the
+                # GPU's shared memory: block-gather (3) at eps 1e-9 in double
+                # precision with upsampfac 1.25 needs 134 kB, which an L40
+                # (101 kB) lacks and an H100 (228 kB) has. The library's own
+                # choice then runs; only if it fails too is memory the cause.
+                try:
+                    _PLANS[key] = create(None)
+                except RuntimeError:
+                    pass
+                else:
+                    logger.warning(
+                        f"cuFINUFFT refused gpu_method={gpu_method} for a "
+                        f"type-{kind} plan on {device} ({dtype}, eps {eps:g}, "
+                        f"upsampfac {upsampfac:g}), likely for want of shared "
+                        "memory; using the library's choice of method"
+                    )
+                    return _PLANS[key], True
             if attempt:
                 raise torch.OutOfMemoryError(
                     f"cuFINUFFT could not create a type-{kind} plan for a "
                     f"{shape} grid on {device} ({err}); it needs "
-                    f"{_plan_bytes(shape, double) / 2**30:.1f} GiB of free device "
+                    f"{n_trans * _plan_bytes(shape, double, upsampfac) / 2**30:.1f} GiB of free device "
                     "memory beyond what torch holds"
                 ) from err
             for other in [k for k in _PLANS if k[3] and k[4] == key[4]]:
                 del _PLANS[other]
     raise AssertionError("unreachable")
+
+
+@contextlib.contextmanager
+def _quiet_refused_plan_teardown() -> Iterator[None]:
+    """
+    Silence the teardown of a plan cuFINUFFT refused to create.
+
+    A refused `cufinufft.Plan` is collected half-built, and its ``__del__``
+    raises "Error destroying plan.", which Python prints as an ignored
+    exception. The refusal itself is raised and handled by the caller.
+    """
+    previous = sys.unraisablehook
+
+    def hook(unraisable: Any) -> None:
+        if not (
+            isinstance(unraisable.exc_value, RuntimeError)
+            and "destroying plan" in str(unraisable.exc_value)
+        ):
+            previous(unraisable)
+
+    sys.unraisablehook = hook
+    try:
+        yield
+    finally:
+        sys.unraisablehook = previous
 
 
 _CUFINUFFT_LOADS: list[bool] = []
@@ -252,6 +389,8 @@ def _execute(
     pts: torch.Tensor,
     shape: tuple[int, ...],
     eps: float,
+    upsampfac: float = _UPSAMPFAC,
+    gpu_method: int | None = None,
 ) -> torch.Tensor:
     """
     Type-1 or type-2 transforms through a cached plan, on ``values``' device.
@@ -259,16 +398,32 @@ def _execute(
     ``values`` may carry leading batch dimensions (before the grid for a
     type 2, before the M samples for a type 1): every item is transformed at
     the same points, which are set once, since sorting them costs more than
-    a transform (2.6 against 1.8 ms for a 432^2 image).
+    a transform (2.6 against 1.8 ms for a 432^2 image). On the GPU the items
+    also go through one execute per `_stack_size` of them, not one each:
+    cuFINUFFT's per-execute setup costs ~1.5 ms of host time, which one per
+    image made most of a converged-solver pass on EMPIAR-13202, whose
+    batches, in file order, hold a few anisomag groups of ~40 images each.
     """
     double = values.dtype == torch.complex128
-    plan, gpu = _cached_plan(kind, shape, double, values.device, eps)
     core = len(shape) if kind == 2 else 1
     batch = values.shape[: values.ndim - core]
     flat = values.reshape(-1, *values.shape[values.ndim - core :])
+    k = _stack_size(len(flat), shape, double)
+    plan, gpu = _cached_plan(
+        kind, shape, double, values.device, eps, k, upsampfac, gpu_method
+    )
     if gpu:
         plan.setpts(*pts)
-        out = torch.stack([plan.execute(v.contiguous()) for v in flat])
+        if k == 1:
+            out = torch.stack([plan.execute(v.contiguous()) for v in flat])
+        else:
+            parts = []
+            for chunk in flat.split(k):
+                n = len(chunk)
+                if n < k:  # the plan's fixed stack size; zero grids transform to zero
+                    chunk = torch.cat([chunk, chunk.new_zeros(k - n, *chunk.shape[1:])])
+                parts.append(plan.execute(chunk.contiguous())[:n])
+            out = torch.cat(parts)
     else:
         p = pts.cpu().numpy()
         plan.setpts(*p)

@@ -45,7 +45,7 @@ def set_seed(seed: int) -> None:
     import torch
 
     random.seed(seed)
-    np.random.seed(seed)
+    np.random.seed(seed)  # noqa: NPY002
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
@@ -77,6 +77,33 @@ def derive_seed(seed: int, *keys: int) -> int:
     import numpy as np
 
     return int(np.random.SeedSequence(seed, spawn_key=tuple(keys)).generate_state(1)[0])
+
+
+def derive_seeds(
+    seed: int | None, ids: torch.Tensor, stage: int, *keys: int
+) -> list[int] | None:
+    """
+    One `derive_seed` per image, keyed ``(id, stage, *keys)``; None without a seed.
+
+    Parameters
+    ----------
+    seed : int or None
+        The run's seed. None leaves every draw on the global stream.
+    ids : torch.Tensor
+        The images' global indices.
+    stage : int
+        The pipeline stage drawing (``imaging._stages.SEED_STAGE_*``).
+    *keys : int
+        Further indices, such as a tilt.
+
+    Returns
+    -------
+    list of int or None
+        One seed per image, or None when `seed` is None.
+    """
+    if seed is None:
+        return None
+    return [derive_seed(seed, int(i), stage, *keys) for i in ids.tolist()]
 
 
 class seeded_rng:

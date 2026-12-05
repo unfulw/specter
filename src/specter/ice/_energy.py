@@ -1,5 +1,5 @@
 """
-ML-BOP coarse-grained water potential — structural diagnostic for ice beads.
+ML-BOP coarse-grained water potential for ice beads.
 
 Implements the machine-learned bond-order potential (ML-BOP) for
 coarse-grained water, as described in:
@@ -24,12 +24,14 @@ Total energy (standard Tersoff normalization, since b_ij != b_ji in general):
 
     E = 0.5 * sum_i sum_{j != i} f_C(r_ij) * [f_R(r_ij) + b_ij * f_A(r_ij)]
 
-This is used here purely as a **diagnostic**: each icemaker bead is a
-coarse-grained water molecule, so scoring a generated configuration with
-ML-BOP gives a lower-is-more-ice-like structural sanity check that is
-independent of whatever objective the icemaker itself optimized (RDF
-matching, kernel matching, etc.). It is not wired into any generation
-hot path — call it manually on coordinates you want to inspect.
+Each icemaker bead is a coarse-grained water molecule, so ML-BOP scores
+how ice-like a configuration's local structure is. The energy drives
+generation: :meth:`~specter.ice.GradientSKIcemaker.anneal` integrates its
+forces, :meth:`~specter.ice.GradientSKIcemaker.optimize` adds
+``mlbop_strength * (E_per_atom - mlbop_target) ** 2`` to the S(k) loss,
+and :class:`~specter.ice._bank.IceBank` uses it to relax tile seams when
+``relax_steps > 0``. It is also recorded as a per-configuration quality
+measure in the ice library.
 
 UNITS
 -----
@@ -67,6 +69,14 @@ import math
 import torch
 import vesin_torch
 
+from . import _mlbop_triton
+
+#: ML-BOP energy per atom of real low-density amorphous ice (LDA, MD at 80 K),
+#: stable to +/-0.0001 eV across widely separated MD frames: the target an
+#: optimised or seam-relaxed configuration is held to, so that it matches
+#: that phase of ice rather than drifting to a more crystalline packing.
+LDA_ENERGY_PER_ATOM_EV = -0.413
+
 # ML-BOP, Table 3, Chan et al., Nat. Commun. 10, 379 (2019)
 ML_BOP_PARAMS: dict[str, float] = {
     "A": 1684.301476,  # eV, repulsive prefactor
@@ -94,7 +104,8 @@ class NeighborListCache:
     evaluation recomputes the pair vectors from the CURRENT positions and the
     cached ``(i, j, cell shift)``, so distances stay differentiable with
     respect to the positions and pairs that have drifted past ``r_cut``
-    simply carry ``f_C = 0``.
+    simply carry ``f_C = 0``. A change of cutoff, cell or atom count also
+    forces a rebuild, so one cache may be shared between systems.
 
     Worth having wherever the same system is evaluated repeatedly at nearby
     positions: an L-BFGS line search evaluates the ice loss several times per
@@ -121,6 +132,10 @@ class NeighborListCache:
         self.j: torch.Tensor | None = None
         self.shift: torch.Tensor | None = None
         self.rebuilds = 0
+        self._table: torch.Tensor | None = None
+        self._table_reference: torch.Tensor | None = None
+        self._pairs_key: tuple[float, torch.Tensor] | None = None
+        self._table_key: tuple[float, tuple[float, ...]] | None = None
 
     def pairs(
         self, positions: torch.Tensor, box_t: torch.Tensor, r_cut: float
@@ -147,7 +162,14 @@ class NeighborListCache:
             same units as `positions`, shape ``(n_pairs, 3)``.
         """
         pos = positions.detach()
-        if self.reference is not None and self.i is not None:
+        if (
+            self.reference is not None
+            and self.i is not None
+            and self._pairs_key is not None
+            and self.reference.shape == pos.shape
+            and self._pairs_key[0] == r_cut
+            and torch.equal(self._pairs_key[1], box_t)
+        ):
             moved = float((pos - self.reference).abs().max())
             if moved <= self.skin / 2:
                 assert self.j is not None and self.shift is not None
@@ -157,8 +179,52 @@ class NeighborListCache:
         self.i, self.j = i, j
         self.shift = S.to(pos.dtype) @ box_t
         self.reference = pos.clone()
+        self._pairs_key = (r_cut, box_t.detach().clone())
         self.rebuilds += 1
         return i, j, self.shift
+
+    def table(
+        self,
+        positions: torch.Tensor,
+        box: tuple[float, float, float],
+        r_cut: float,
+    ) -> torch.Tensor:
+        """
+        Dense neighbour table for the Triton kernels, rebuilt only when needed.
+
+        The counterpart of :meth:`pairs` for
+        :func:`specter.ice._mlbop_triton.neighbor_table`, under the same
+        ``skin / 2`` rule and with its own reference positions.
+
+        Parameters
+        ----------
+        positions : torch.Tensor
+            Current positions, shape ``(N, 3)``, on CUDA.
+        box : tuple[float, float, float]
+            Orthorhombic cell lengths.
+        r_cut : float
+            The potential's own cutoff; the table is built at ``r_cut + skin``.
+
+        Returns
+        -------
+        torch.Tensor
+            int32, shape ``(N, K)``, padded with -1.
+        """
+        pos = positions.detach()
+        if (
+            self._table is not None
+            and self._table_reference is not None
+            and self._table_reference.shape == pos.shape
+            and self._table_key == (r_cut, tuple(box))
+        ):
+            moved = float((pos - self._table_reference).abs().max())
+            if moved <= self.skin / 2:
+                return self._table
+        self._table = _mlbop_triton.neighbor_table(pos, box, r_cut + self.skin)
+        self._table_reference = pos.clone()
+        self._table_key = (r_cut, tuple(box))
+        self.rebuilds += 1
+        return self._table
 
 
 class MLBOP:
@@ -354,6 +420,65 @@ class MLBOP:
             if cos_theta_arr.numel()
             else nan,
         }
+
+    def _params(self) -> dict[str, float]:
+        return {
+            "A": self.A,
+            "B": self.B,
+            "lambda1": self.lambda1,
+            "lambda2": self.lambda2,
+            "R": self.R,
+            "D": self.D,
+            "beta": self.beta,
+            "n": self.n,
+            "c": self.c,
+            "d": self.d,
+            "cos_theta0": self.cos_theta0,
+        }
+
+    def total_energy(
+        self,
+        positions: torch.Tensor,
+        box_size: tuple[float, float, float],
+        neighbor_cache: NeighborListCache,
+    ) -> torch.Tensor:
+        """
+        Periodic total energy alone, differentiable, on the fastest path.
+
+        On CUDA with an orthorhombic cell at least three list cutoffs
+        across (see :func:`specter.ice._mlbop_triton.supported`), the fused
+        Triton kernel evaluates the energy and its forces together, about
+        5x faster than :meth:`compute_energy` at 527k molecules. Otherwise
+        this is ``compute_energy(..., compute_dtype=torch.float32)``'s
+        ``E_total``. Both form pair vectors in `positions`' dtype and
+        evaluate the potential in float32.
+
+        Parameters
+        ----------
+        positions : torch.Tensor
+            Bead positions in Angstrom, shape ``(N, 3)``. May require grad.
+        box_size : tuple[float, float, float]
+            Orthorhombic cell lengths.
+        neighbor_cache : NeighborListCache
+            Verlet-skin neighbour list kept across calls.
+
+        Returns
+        -------
+        torch.Tensor
+            Total energy in eV, 0-d, in `positions`' dtype.
+        """
+        if _mlbop_triton.supported(
+            positions, box_size, self.r_cut + neighbor_cache.skin
+        ):
+            table = neighbor_cache.table(positions, box_size, self.r_cut)
+            return _mlbop_triton.energy(positions, table, box_size, self._params())
+        return self.compute_energy(
+            positions,
+            box_size=box_size,
+            pbc=True,
+            neighbor_cache=neighbor_cache,
+            compute_dtype=torch.float32,
+        )["E_total"]
 
     def compute_energy(
         self,

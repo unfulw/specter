@@ -1,27 +1,27 @@
 """
 Molecular crowding: `CrowdWithDuplicates` places rotated copies of one
 template around a particle or across a micrograph, with the placement
-filters (ice-surface adsorption, local ice thickness) and the insertion
-kernel it uses.
+filters (ice-surface adsorption, local ice thickness). The copies are
+stamped by :func:`~specter.arrays.insert_particles_into_micrograph`.
 """
 
 from __future__ import annotations
 
-import contextlib
 
 import math
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
-import lightning as L
+from ._device_module import DeviceModule
+import roma
 import torch
 
-from .arrays import clip_insert_bounds
+from .arrays import insert_particles_into_micrograph
+from .arrays._padding import clip_insert_bounds
 from .coords import poisson_disk_neighbors, poisson_disk_neighbors_3d
-from .cpu_threads import limited_cpu_threads
 from .progress import track
 
 from . import rotations
+from .rotations import fold_subvoxel_offsets
 
 if TYPE_CHECKING:
     from .ice import IceProfile
@@ -29,208 +29,11 @@ if TYPE_CHECKING:
 __all__ = [
     "poisson_disk_neighbors",
     "poisson_disk_neighbors_3d",
-    "insert_particles_into_micrograph",
-    "fold_subvoxel_offsets",
     "filter_by_z_density",
     "filter_by_local_z_density",
     "rotation_safe_crop",
     "CrowdWithDuplicates",
 ]
-
-
-def insert_particles_into_micrograph(
-    volumes: torch.Tensor,
-    positions: torch.Tensor,
-    pixel_size: float = 1.0,
-    micro_shape: tuple[int, int, int] | None = None,
-    micrograph: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """
-    Insert rotated 3D volumes into a 3D micrograph centered at the origin.
-
-    Parameters
-    ----------
-    volumes : torch.Tensor
-        Rotated volumes with shape (N, Zp, Yp, Xp) where N is the number
-        of particles to insert.
-    positions : torch.Tensor
-        Particle center coordinates in physical units (x, y, z) with shape
-        (N, 3) or (N, 2). Origin is at the center of the micrograph. If
-        shape is (N, 2), z-coordinates are assumed to be zero.
-    pixel_size : float, optional
-        Physical size of one pixel in same units as positions. Default is 1.0.
-    micro_shape : tuple of int, optional
-        Shape of micrograph (Z, Y, X). Required if micrograph is None.
-    micrograph : torch.Tensor, optional
-        Existing micrograph to insert volumes into. If None, a new micrograph
-        is created with shape micro_shape.
-
-    Returns
-    -------
-    micrograph : torch.Tensor
-        Micrograph with volumes inserted, shape (Z, Y, X).
-
-    Raises
-    ------
-    ValueError
-        If neither micro_shape nor micrograph is provided.
-
-    Notes
-    -----
-    If a particle extends beyond the micrograph boundaries, only the portion
-    within bounds is inserted (clipping at edges).
-
-    Each volume is stamped at the whole voxel nearest its position, with its
-    index ``n // 2`` on that voxel; the remainder, up to half a voxel per
-    axis, is not applied here. A caller that resamples its copies anyway
-    (every rotated copy does) carries it through that resampling instead,
-    with :func:`fold_subvoxel_offsets`, and passes the whole-voxel positions
-    that function returns.
-    """
-    N, Zp, Yp, Xp = volumes.shape
-    device = volumes.device
-
-    # Allocate micrograph
-    if micrograph is not None:
-        micrograph = micrograph.to(device)
-        Z, Y, X = micrograph.shape
-    elif micro_shape is not None:
-        Z, Y, X = micro_shape
-        micrograph = torch.zeros(micro_shape, device=device)
-    else:
-        raise ValueError(
-            "Must provide either `micro_shape` or an existing `micrograph`."
-        )
-
-    volumes = volumes.to(device)
-    positions = positions.to(device)
-    if positions.shape[1] == 2:
-        zeros = torch.zeros(
-            (positions.shape[0], 1), device=positions.device, dtype=positions.dtype
-        )
-        positions = torch.cat([positions, zeros], dim=1)
-
-    # Convert from physical units to pixel indices
-    positions_pixels = positions / pixel_size
-    positions_int = positions_pixels.round().long()  # shape (N, 3), order (x, y, z)
-
-    # Micrograph center indices
-    cz_center = Z // 2
-    cy_center = Y // 2
-    cx_center = X // 2
-
-    # Per particle: a bounds clip and one slice add. Under the default
-    # thread pool of a many-core host the small CPU ops dominate; see
-    # cpu_threads. A CUDA canvas has no CPU tensor op in the loop at all,
-    # so the cap there only pays `torch.set_num_threads`' pool-resize cost
-    # (3.15 ms per down/up pair at a 64-thread pool on this host) once per
-    # call -- 337 calls for one 21.5k-instance tomogram species pool.
-    cap = contextlib.nullcontext() if micrograph.is_cuda else limited_cpu_threads()
-    with cap:
-        _insert_all(
-            volumes,
-            positions_int,
-            (cz_center, cy_center, cx_center),
-            (Zp, Yp, Xp),
-            (Z, Y, X),
-            micrograph,
-        )
-    return micrograph
-
-
-def fold_subvoxel_offsets(
-    theta: torch.Tensor,
-    positions: torch.Tensor,
-    pixel_size: float,
-    template_shape: Sequence[int],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Move each copy's sub-voxel offset into the affine that resamples it.
-
-    :func:`insert_particles_into_micrograph` stamps at whole voxels, so on its
-    own a copy lands up to half a voxel from its recorded position on every
-    axis. A rotated copy is resampled anyway, and a translation in the same
-    affine costs nothing: this splits each position into the whole voxel the
-    copy is stamped at and the remainder, which the rotation then applies.
-
-    Parameters
-    ----------
-    theta : torch.Tensor
-        Affine matrices from :func:`~specter.rotations.build_affine_matrix`,
-        shape (N, 3, 4), applied to the template by
-        :func:`~specter.rotations.rotate_volume` (``origin="relion"``).
-    positions : torch.Tensor
-        Copy centres (x, y, z) in physical units, origin at the canvas centre,
-        shape (N, 3) or (N, 2) (z taken as zero).
-    pixel_size : float
-        Voxel size, in the units of `positions`.
-    template_shape : sequence of int
-        Shape (Z, Y, X) of the volume `theta` will be applied to; the
-        translation is normalised by its x width.
-
-    Returns
-    -------
-    theta : torch.Tensor
-        The affines with the remainder added as a lab-frame displacement,
-        shape (N, 3, 4).
-    positions_whole : torch.Tensor
-        Positions rounded to whole voxels, in physical units, shape (N, 3),
-        to pass to :func:`insert_particles_into_micrograph`.
-
-    Notes
-    -----
-    ``build_affine_matrix(R, T)`` displaces the density by ``-T`` in the lab
-    frame whatever ``R`` is, by pre-rotating ``T``; the remainder ``f`` is
-    therefore added as ``R @ (-f)`` in the normalised units of
-    :func:`~specter.rotations.translations_angstrom_to_torch`, on top of any
-    translation `theta` already carries. The rounding is the one
-    :func:`insert_particles_into_micrograph` applies, so the two parts add
-    back to the position exactly. Trilinear resampling conserves the first
-    moment of a shifted density, so the copy's centroid lands on its position
-    to interpolation accuracy rather than to the nearest voxel.
-    """
-    if positions.shape[1] == 2:
-        positions = torch.cat([positions, positions.new_zeros(len(positions), 1)], 1)
-    voxels = positions / pixel_size
-    whole = voxels.round()
-    remainder = (voxels - whole).to(device=theta.device, dtype=theta.dtype)
-    shift = rotations.translations_angstrom_to_torch(
-        -remainder, int(template_shape[-1]), 1.0
-    )
-    R = theta[..., :3]
-    t = theta[..., 3] + torch.einsum("bij,bj->bi", R, shift)
-    return torch.cat([R, t.unsqueeze(-1)], dim=-1), whole * pixel_size
-
-
-def _insert_all(
-    volumes: torch.Tensor,
-    positions_int: torch.Tensor,
-    center: tuple[int, int, int],
-    part_shape: tuple[int, int, int],
-    micro_shape: tuple[int, int, int],
-    micrograph: torch.Tensor,
-) -> None:
-    """The insertion loop of :func:`insert_particles_into_micrograph`."""
-    cz_center, cy_center, cx_center = center
-    Zp, Yp, Xp = part_shape
-    Z, Y, X = micro_shape
-    # One host transfer for the whole chunk rather than three `.item()`s per
-    # particle: on a CUDA tensor each of those is a separate device
-    # synchronisation, and the loop does nothing else that needs one.
-    positions_list = positions_int.cpu().tolist()
-    for i, (px_i, py_i, pz_i) in enumerate(positions_list):
-        # Convert centered coords to array indices
-        cx_index = cx_center + px_i
-        cy_index = cy_center + py_i
-        cz_index = cz_center + pz_i
-
-        bounds = clip_insert_bounds(
-            (cz_index, cy_index, cx_index), (Zp, Yp, Xp), (Z, Y, X)
-        )
-        if bounds is None:
-            continue
-        dst, src = bounds
-        micrograph[dst] += volumes[i][src]
 
 
 def _local_z_density_probs(
@@ -413,6 +216,75 @@ _CROP_RADIUS_CHUNK_VOXELS = 2**24
 _SUBVOXEL_SHIFT_REACH = math.sqrt(3.0) / 2
 
 
+def support_radius(volume: torch.Tensor) -> float:
+    """
+    Distance from the box centre to the furthest nonzero voxel, in voxels.
+
+    The centre is ``(n - 1) / 2`` on each axis, the point a rotation turns
+    about. Evaluated a z-chunk at a time, so no whole-volume radius grid is
+    held.
+
+    Parameters
+    ----------
+    volume : torch.Tensor
+        Template of shape ``(..., Z, Y, X)``.
+
+    Returns
+    -------
+    float
+        The radius, or -1.0 for an all-zero volume.
+    """
+    nz, ny, nx = volume.shape[-3:]
+    axis_grid = [
+        torch.arange(n, device=volume.device, dtype=torch.float32) - (n - 1) / 2
+        for n in (nz, ny, nx)
+    ]
+    plane_r2 = axis_grid[1][:, None] ** 2 + axis_grid[2][None, :] ** 2
+    furthest_r2 = -1.0
+    chunk = max(1, _CROP_RADIUS_CHUNK_VOXELS // (ny * nx))
+    for z0 in range(0, nz, chunk):
+        occupied = volume[..., z0 : z0 + chunk, :, :] != 0
+        if not bool(occupied.any()):
+            continue
+        r2 = plane_r2 + (axis_grid[0][z0 : z0 + chunk] ** 2)[:, None, None]
+        furthest_r2 = max(
+            furthest_r2, float(torch.where(occupied, r2, r2.new_zeros(())).amax())
+        )
+    return math.sqrt(furthest_r2) if furthest_r2 >= 0 else -1.0
+
+
+def zero_outside_sphere_(volume: torch.Tensor, radius: float) -> torch.Tensor:
+    """
+    Zero every voxel further than `radius` voxels from the box centre, in place.
+
+    The centre is the one :func:`support_radius` measures from. A z-chunk at
+    a time, as there.
+
+    Parameters
+    ----------
+    volume : torch.Tensor
+        ``(Z, Y, X)``; modified in place.
+    radius : float
+        Radius in voxels.
+
+    Returns
+    -------
+    torch.Tensor
+        `volume` itself.
+    """
+    nz, ny, nx = volume.shape[-3:]
+    axis_grid = [
+        torch.arange(n, device=volume.device, dtype=torch.float32) - (n - 1) / 2
+        for n in (nz, ny, nx)
+    ]
+    plane_r2 = axis_grid[1][:, None] ** 2 + axis_grid[2][None, :] ** 2
+    chunk = max(1, _CROP_RADIUS_CHUNK_VOXELS // (ny * nx))
+    for z0 in range(0, nz, chunk):
+        r2 = plane_r2 + (axis_grid[0][z0 : z0 + chunk] ** 2)[:, None, None]
+        volume[..., z0 : z0 + chunk, :, :].masked_fill_(r2 > radius * radius, 0.0)
+    return volume
+
+
 def rotation_safe_crop(volume: torch.Tensor) -> torch.Tensor:
     """
     The smallest centred crop no rotation about the centre can move density
@@ -460,22 +332,8 @@ def rotation_safe_crop(volume: torch.Tensor) -> torch.Tensor:
     duplicate.
     """
     nz, ny, nx = volume.shape[-3:]
-    axis_grid = [
-        torch.arange(n, device=volume.device, dtype=torch.float32) - (n - 1) / 2
-        for n in (nz, ny, nx)
-    ]
-    plane_r2 = axis_grid[1][:, None] ** 2 + axis_grid[2][None, :] ** 2
-    furthest_r2 = -1.0
-    chunk = max(1, _CROP_RADIUS_CHUNK_VOXELS // (ny * nx))
-    for z0 in range(0, nz, chunk):
-        occupied = volume[..., z0 : z0 + chunk, :, :] != 0
-        if not bool(occupied.any()):
-            continue
-        r2 = plane_r2 + (axis_grid[0][z0 : z0 + chunk] ** 2)[:, None, None]
-        furthest_r2 = max(
-            furthest_r2, float(torch.where(occupied, r2, r2.new_zeros(())).amax())
-        )
-    if furthest_r2 < 0:
+    furthest = support_radius(volume)
+    if furthest < 0:
         return volume
     # Plus the interpolation's own reach. `rotate_volume` resamples
     # trilinearly, so an output voxel takes from the eight source voxels
@@ -485,7 +343,7 @@ def rotation_safe_crop(volume: torch.Tensor) -> torch.Tensor:
     # difference -- it cost 20% of a blob's density in the test that pins
     # this. And plus the sub-voxel offset `fold_subvoxel_offsets` folds into
     # the same resample, at most half a voxel per axis.
-    radius = math.sqrt(furthest_r2) + math.sqrt(3.0) + _SUBVOXEL_SHIFT_REACH
+    radius = furthest + math.sqrt(3.0) + _SUBVOXEL_SHIFT_REACH
 
     sides = []
     for n in (nz, ny, nx):
@@ -503,7 +361,7 @@ def rotation_safe_crop(volume: torch.Tensor) -> torch.Tensor:
     ].contiguous()
 
 
-class CrowdWithDuplicates(L.LightningModule):
+class CrowdWithDuplicates(DeviceModule):
     """
     Generates multiple duplicates of a 3D volume within a micrograph using
     Poisson-disk sampling for spatial placement and random rotations for orientation.
@@ -518,17 +376,17 @@ class CrowdWithDuplicates(L.LightningModule):
     V : torch.Tensor
         The 3D volume to be duplicated, shape (D, H, W).
     dx : float
-        Pixel size of the volume in the same units as `min_distance` (pixels).
+        Voxel size of the volume, Å/pixel.
     min_distance : float
-        Minimum separation between particle duplicates in pixels for Poisson-disk sampling.
+        Minimum separation between particle duplicates for Poisson-disk sampling, Å.
     nxy_out : int, optional
-        Output micrograph size in xy dimensions (pixels). Defaults to V.shape[1].
+        Output micrograph size in xy dimensions (pixels). Defaults to V.shape[0].
     nz_out : int, optional
         Output micrograph size in z dimension (pixels). Defaults to V.shape[0].
     max_distance_z : float, optional
-        Maximum extent in z for placing duplicates (pixels). Defaults to nz_out * dx + min_distance.
+        Maximum extent in z for placing duplicates, Å. Defaults to V.shape[0] * dx + min_distance.
     max_distance_xy : float, optional
-        Maximum extent in xy for placing duplicates (pixels). Defaults to nxy_out * dx + min_distance.
+        Maximum extent in xy for placing duplicates, Å. Defaults to V.shape[0] * dx + min_distance.
     method : {'2d', '3d'}, optional
         Poisson-disk sampling method. '2d' samples in xy plane only (z=0),
         '3d' samples in full 3D volume. Default is '3d'.
@@ -645,6 +503,13 @@ class CrowdWithDuplicates(L.LightningModule):
         a rough oversampling factor, not a target count (RSA saturates
         well before exhausting the pool at realistic density). Ignored for
         ``'poisson_disk'``, which has its own ``n_points``.
+    orientations : torch.Tensor, optional
+        Source poses as unit quaternions, shape (m, 4), roma ``xyzw``. Each
+        duplicate takes the viewing direction of one of them and a uniform
+        in-plane angle (`rotations.resample_viewing_directions`), which
+        reproduces a dataset's preferred orientations. The shape backend
+        draws its rotation cache the same way. Default None: uniform
+        orientations.
 
     Attributes
     ----------
@@ -700,6 +565,7 @@ class CrowdWithDuplicates(L.LightningModule):
         packing_stall_patience: int = 5000,
         packing_seed: int | None = None,
         n_candidates: int | None = None,
+        orientations: torch.Tensor | None = None,
     ):
         super().__init__()
         if packing_backend == "shape" and atom_coordinates is None:
@@ -716,6 +582,7 @@ class CrowdWithDuplicates(L.LightningModule):
         self.packing_stall_patience = packing_stall_patience
         self.packing_seed = packing_seed
         self.n_candidates = n_candidates
+        self.orientations = orientations
 
         self.register_buffer("V", V)
         self.dx = dx
@@ -901,6 +768,9 @@ class CrowdWithDuplicates(L.LightningModule):
             stall_patience=self.packing_stall_patience,
             seed=self.packing_seed,
             device=str(self.device),
+            species_orientations=(
+                None if self.orientations is None else [self.orientations]
+            ),
         )
 
         if self.ice_profile is not None:
@@ -956,6 +826,10 @@ class CrowdWithDuplicates(L.LightningModule):
         self.N = len(self.coords)
         if self.packing_backend == "shape":
             R = self._shape_rotations
+        elif self.orientations is not None:
+            R = roma.unitquat_to_rotmat(
+                rotations.resample_viewing_directions(self.orientations, self.N)
+            )
         else:
             R = rotations.random_rotation_matrix(self.N)
         # in case only one position was found, ensures R is (1,3,3)
@@ -978,6 +852,94 @@ class CrowdWithDuplicates(L.LightningModule):
             cached = (key, rotation_safe_crop(self.V))
             self._rotation_template_cache = cached
         return cached[1]
+
+    def placements(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """
+        Draw the duplicates' positions and orientations, as :meth:`forward` does.
+
+        Returns
+        -------
+        tuple of torch.Tensor, or None
+            The template the copies are rotated from
+            (:meth:`_rotation_template`), their affines with the sub-voxel
+            part of each position folded in, ``(N, 3, 4)``, and their
+            positions rounded to whole voxels, ``(N, 3)`` in Angstrom (see
+            :func:`~specter.rotations.fold_subvoxel_offsets`); None when no
+            position was drawn.
+        """
+        self.generate_coordinates()
+        self.generate_affine_matrices()
+        if len(self.coords) == 0:
+            return None
+        # Each duplicate is stamped at a whole voxel and the sub-voxel rest of
+        # its position rides on the rotation's own resample. Folded once for
+        # all N, so the chunk loop gains no per-chunk host transfer.
+        template = self._rotation_template()
+        theta, whole = fold_subvoxel_offsets(
+            self.theta.to(template.device), self.coords, self.dx, template.shape
+        )
+        return template, theta, whole
+
+    def stamp_rows(
+        self,
+        into: torch.Tensor,
+        z_start: int,
+        placed: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    ) -> torch.Tensor:
+        """
+        Add the duplicates' share of slices ``z_start`` onwards to `into`.
+
+        `into` holds slices ``z_start`` to ``z_start + len(into)`` of the
+        ``(nz_out, nxy_out, nxy_out)`` canvas :meth:`forward` stamps; each
+        copy is rotated over the rows that land there only. Every voxel
+        receives the values and additions :meth:`forward` gives it, in the
+        same order, so the slabs of a canvas stamped this way make up the
+        canvas :meth:`forward` returns, bit for bit.
+
+        Parameters
+        ----------
+        into : torch.Tensor
+            ``(Z, nxy_out, nxy_out)`` slab, modified in place.
+        z_start : int
+            Its first slice in the canvas.
+        placed : tuple or None
+            :meth:`placements`.
+
+        Returns
+        -------
+        torch.Tensor
+            `into`.
+        """
+        if placed is None:
+            return into
+        template, theta, whole = placed
+        canvas = (self.nz_out, self.nxy_out, self.nxy_out)
+        z_end = z_start + into.shape[0]
+        # As insert_particles_into_micrograph places them.
+        centres = (whole.to(template.device) / self.dx).round().long().cpu().tolist()
+        for i, (px, py, pz) in enumerate(centres):
+            bounds = clip_insert_bounds(
+                (canvas[0] // 2 + pz, canvas[1] // 2 + py, canvas[2] // 2 + px),
+                tuple(template.shape),
+                canvas,
+            )
+            if bounds is None:
+                continue
+            dst, src = bounds
+            lo, hi = max(dst[0].start, z_start), min(dst[0].stop, z_end)
+            if lo >= hi:
+                continue
+            rows = slice(
+                src[0].start + lo - dst[0].start, src[0].start + hi - dst[0].start
+            )
+            copy = rotations.rotate_volume(
+                template, theta[i : i + 1], padding_mode="zeros", z_rows=rows
+            )[0]
+            into[lo - z_start : hi - z_start, dst[1], dst[2]] += copy[:, src[1], src[2]]
+            del copy
+        return into
 
     def forward(self, into: torch.Tensor | None = None) -> torch.Tensor:
         """
@@ -1002,9 +964,8 @@ class CrowdWithDuplicates(L.LightningModule):
             nxy_out) -- ``into`` itself when given. All-zeros (or ``into``
             unchanged) if no candidate positions were generated.
         """
-        self.generate_coordinates()
-        self.generate_affine_matrices()
-        if len(self.coords) == 0:
+        placed = self.placements()
+        if placed is None:
             if into is not None:
                 return into
             return torch.zeros(
@@ -1026,13 +987,7 @@ class CrowdWithDuplicates(L.LightningModule):
             micrograph = torch.zeros(
                 self.nz_out, self.nxy_out, self.nxy_out, device=accumulator_device
             )
-        # Each duplicate is stamped at a whole voxel and the sub-voxel rest of
-        # its position rides on the rotation's own resample. Folded once for
-        # all N, so the chunk loop gains no per-chunk host transfer.
-        template = self._rotation_template()
-        theta, whole = fold_subvoxel_offsets(
-            self.theta.to(template.device), self.coords, self.dx, template.shape
-        )
+        template, theta, whole = placed
         for start in track(
             range(0, self.N, self.chunk_size),
             description="Rotating duplicates and insert into micrograph",

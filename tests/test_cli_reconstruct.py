@@ -356,6 +356,25 @@ def test_run_reconstruction_writes_a_numbered_job_directory(
     assert job["params"]["test_run"] is True
 
 
+def test_linear_ctf_model_reconstructs_from_a_config(
+    particle_data: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """`scattering_model="ctf"` (the no-Ewald-correction forward model) passes
+    config validation and runs the whole reconstruction path."""
+    cs_file, mrc_file = particle_data
+    output_dir = tmp_path / "out"
+    config = _config(cs_file, mrc_file, output_dir)
+    config.halfset = "all"
+    config.scattering_model = "ctf"
+    config.rotate_mode = "surface"
+    validate_config(config)
+
+    run_reconstruction(config)
+
+    volume = mrcfile.read(output_dir / "reconstructions" / "J001" / "volume.mrc")
+    assert np.isfinite(volume).all() and np.abs(volume).max() > 0
+
+
 def test_run_reconstruction_halfsets_share_one_job(
     particle_data: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -735,27 +754,14 @@ def test_collect_gives_up_once_every_worker_has_exited() -> None:
     assert _collect_halfset_result(procs, q, poll_seconds=0.01) is None
 
 
-@pytest.mark.parametrize(
-    ("halfset", "project", "job_id", "rejected"),
-    [
-        # gold opens its Job once and gives each halfset worker one device.
-        ("gold", "p", None, False),
-        ("gold", None, None, False),
-        # A single halfset or "all" runs under DDP, which re-executes per rank,
-        # and a reconstruction is tracked whether or not project is set.
-        ("all", None, None, True),
-        ("A", "p", None, True),
-        ("all", "p", "J003", False),
-    ],
-)
-def test_multi_gpu_job_id_pin_follows_dispatch_shape(
-    halfset: str,
-    project: str | None,
-    job_id: str | None,
-    rejected: bool,
-    tmp_path: Path,
+@pytest.mark.parametrize("halfset", ["gold", "all", "A"])
+def test_a_multi_gpu_reconstruction_numbers_its_own_job(
+    halfset: str, tmp_path: Path
 ) -> None:
-    """Only a DDP-dispatched reconstruction needs its job_id pinned."""
+    """
+    No multi-GPU reconstruction needs its job_id pinned: only the fit runs
+    once per GPU, so one process opens the Job whatever the halfset.
+    """
     for name in ("a.cs", "b.mrc"):
         (tmp_path / name).touch()
     config = ReconstructionConfig(
@@ -764,11 +770,5 @@ def test_multi_gpu_job_id_pin_follows_dispatch_shape(
         dose_per_angstrom=1,
         halfset=halfset,  # type: ignore[arg-type]
         device="0,1",
-        project=project,
-        job_id=job_id,
     )
-    if rejected:
-        with pytest.raises(ValueError, match="job_id"):
-            validate_config(config)
-    else:
-        validate_config(config)
+    validate_config(config)

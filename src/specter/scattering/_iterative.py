@@ -9,7 +9,8 @@ import functools
 
 from collections.abc import Callable, Iterator
 
-import lightning as L
+from .._defaults import FFT_PAD_MARGIN
+from .._device_module import DeviceModule
 import torch
 from torch.utils.checkpoint import checkpoint as _gradient_checkpoint
 
@@ -22,16 +23,21 @@ from ..rotations import VolumeRotator, build_affine_matrix
 from ._kernels import (
     bandlimit_mask,
     fourier_crop_xy,
-    fourier_upsample_xy,
     oversampled_exp,
     frequency_grid,
     fresnel_propagator,
     phase_scale,
+    transmission,
 )
-from specter.options import EwaldSphereSign, GridSamplePadding, ScatteringModel
+from specter.options import (
+    EwaldSphereSign,
+    GridSamplePadding,
+    Interpolation,
+    ScatteringModel,
+)
 
 
-class IterativeScattering(L.LightningModule):
+class IterativeScattering(DeviceModule):
     """
     Scattering module that computes the 2D exitwave from a 3D scattering
     potential using on-the-fly slice sampling. This is highly memory efficient
@@ -67,7 +73,7 @@ class IterativeScattering(L.LightningModule):
         progressbars: bool = True,
         roi_padding_mode: GridSamplePadding = "zeros",
         pad_fft: bool = False,
-        fft_pad_margin: int = 32,
+        fft_pad_margin: int = FFT_PAD_MARGIN,
         oversample: int = 1,
         crop: bool = True,
         keep_pad: bool = False,
@@ -172,6 +178,16 @@ class IterativeScattering(L.LightningModule):
         self.pad_fft = pad_fft
         self.fft_pad_margin = fft_pad_margin
         self.keep_pad = keep_pad
+        #: A deformation of the volume, applied where each slice samples it
+        #: (see ``VolumeRotator.sample_rotated_slices``' ``warp``). Set per
+        #: tilt by `imaging.TiltSeries`; None samples the volume as it is.
+        self.warp: (
+            Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None
+        ) = None
+        #: ``"cubic"`` reads the volume as cubic B-spline coefficients
+        #: (`rotations.cubic_bspline_coefficients_`) wherever a slice samples
+        #: it. Set with the volume by `imaging.TiltSeries`.
+        self.interpolation: Interpolation = "linear"
 
         k = frequency_grid(nxy, pixel_size)
         self.register_buffer("k2", k**2, persistent=False)
@@ -308,7 +324,14 @@ class IterativeScattering(L.LightningModule):
             None for the identity transform (slices are read directly from V).
         is_identity : bool
         """
-        is_identity = self._is_identity(theta_matrix)
+        # A warped volume is resampled even at the identity pose, and spline
+        # coefficients are not the volume's values, so they are never read
+        # directly.
+        is_identity = (
+            self.warp is None
+            and self.interpolation == "linear"
+            and self._is_identity(theta_matrix)
+        )
         if is_identity:
             return V.shape[1], None, is_identity
         nz_new, rotator = self._setup_tilt(V, theta_matrix)
@@ -354,9 +377,27 @@ class IterativeScattering(L.LightningModule):
 
         Parameters
         ----------
+        V : torch.Tensor
+            Potential volume, shape ``(B, Z, Y, X)``.
         slice_positions : torch.Tensor or slice
             Slice indices in processing order. A Python slice avoids an
             advanced-indexing copy for consecutive, unrotated planes.
+        is_identity : bool
+            True to read the slices directly out of `V`, without resampling.
+        rotator : VolumeRotator or None
+            Samples the rotated slices; None, and unused, for the identity.
+        theta_matrix : torch.Tensor
+            Affine rotation matrices, shape ``(B, 3, 4)``; unused for the
+            identity.
+        nz_new : int
+            Number of Z-slices traversed, used to centre the slice indices
+            on the rotated volume.
+        y_start : int
+            Top row of the ROI within `V`'s Y extent (identity only).
+        x_start : int
+            Left column of the ROI within `V`'s X extent (identity only).
+        device : str or torch.device
+            Device the returned slices are placed on.
         roi_size : int, optional
             Size of the square ROI to fetch. Defaults to ``self.nxy``; callers
             that need a larger canvas (e.g. ``multislice`` with ``pad_fft=True``)
@@ -407,6 +448,8 @@ class IterativeScattering(L.LightningModule):
             roi_size=(size, size),
             padding_mode=self.roi_padding_mode,
             device=device,
+            warp=self.warp,
+            interpolation=self.interpolation,
         )
 
     def _iter_slices(
@@ -428,6 +471,15 @@ class IterativeScattering(L.LightningModule):
 
         Parameters
         ----------
+        V : torch.Tensor
+            Potential volume, shape ``(B, Z, Y, X)``.
+        theta_matrix : torch.Tensor
+            Affine rotation matrices, shape ``(B, 3, 4)``.
+        slice_batchsize : int
+            Slices fetched per `_fetch_volume_slices` call for a rotated
+            volume; the identity fetches one at a time.
+        description : str
+            Label of the progress bar.
         roi_size : int, optional
             Size of the square ROI to fetch per slice. Defaults to ``self.nxy``;
             ``multislice`` passes ``self.padded_nxy`` when ``pad_fft=True``.
@@ -543,18 +595,23 @@ class IterativeScattering(L.LightningModule):
 
         fine = canvas * self.oversample
         exitwave = torch.ones(B, fine, fine, device=device, dtype=torch.complex64)
+        scratch: dict[tuple[object, ...], torch.Tensor] = {}
 
         if checkpoint_chunks is None:
-            for i, _, slice_sample in self._iter_slices(
+            for _, _, slice_sample in self._iter_slices(
                 V,
                 theta_matrix,
                 slice_batchsize,
                 "Multislice (Iterative)",
                 roi_size=roi_size,
             ):
-                slice_complex = apply_amplitude_contrast(slice_sample, alpha=self.alpha)
-                slice_complex = fourier_upsample_xy(slice_complex, self.oversample)
-                t = torch.exp(1j * self.sigma * self.pixel_size * slice_complex)
+                t = transmission(
+                    slice_sample,
+                    self.oversample,
+                    self.sigma * self.pixel_size,
+                    self.alpha,
+                    scratch=scratch,
+                )
                 exitwave = ifft2(fft2(t * exitwave) * Fk)
         else:
             nz_new, rotator, is_identity = self._resolve_tilt_setup(V, theta_matrix)
@@ -633,6 +690,7 @@ class IterativeScattering(L.LightningModule):
         wave = torch.ones(
             V.shape[0], fine, fine, device=self.device, dtype=torch.complex64
         )
+        scratch: dict[tuple[object, ...], torch.Tensor] = {}
         elastic_slices = self._iter_slices(
             V, theta_matrix, slice_batchsize, "Elastic slices", roi_size
         )
@@ -654,12 +712,14 @@ class IterativeScattering(L.LightningModule):
                 imaginary = apply_filter(raw)
             if imaginary.shape != elastic.shape:
                 raise ValueError("filtered absorption must match the propagation slice")
-            transmission = torch.exp(
-                self.sigma
-                * self.pixel_size
-                * fourier_upsample_xy(1j * elastic - imaginary, self.oversample)
+            t = transmission(
+                torch.complex(elastic, imaginary),
+                self.oversample,
+                self.sigma * self.pixel_size,
+                self.alpha,
+                scratch=scratch,
             )
-            return ifft2(fft2(transmission * psi) * Fk)
+            return ifft2(fft2(t * psi) * Fk)
 
         def advance_chunk(psi, elastic_block, source_block):
             for elastic, raw in zip(
@@ -760,9 +820,9 @@ class IterativeScattering(L.LightningModule):
                 dev,
                 roi_size=roi_size,
             )[:, 0]
-            sc = apply_amplitude_contrast(s, alpha=self.alpha)
-            sc = fourier_upsample_xy(sc, self.oversample)
-            t = torch.exp(1j * self.sigma * self.pixel_size * sc)
+            t = transmission(
+                s, self.oversample, self.sigma * self.pixel_size, self.alpha
+            )
             exitwave = ifft2(fft2(t * exitwave) * Fk)
         return exitwave
 
@@ -812,26 +872,39 @@ class IterativeScattering(L.LightningModule):
         scattered = fft2(1j * self.sigma * self.pixel_size * slices_c) * F_chunk[None]
         return phase_sum + ifft2(scattered.sum(dim=1))
 
-    def projection(
-        self, V: torch.Tensor, theta_matrix: torch.Tensor, slice_batchsize: int = 1
+    def _projected_potential(
+        self,
+        V: torch.Tensor,
+        theta_matrix: torch.Tensor,
+        slice_batchsize: int,
+        description: str,
     ) -> torch.Tensor:
         """
-        Compute exit wave using iterative projection approximation on a transformed volume.
+        Sum the transformed volume's slices along the beam, ``(B, nxy, nxy)``.
+
+        Parameters
+        ----------
+        V : torch.Tensor
+            Potential volume, shape ``(B, Z, Y, X)``.
+        theta_matrix : torch.Tensor
+            Affine rotation matrices, shape ``(B, 3, 4)``.
+        slice_batchsize : int
+            Slices fetched per `_fetch_volume_slices` call for a rotated
+            volume; the identity fetches one at a time.
+        description : str
+            Label of the progress bar.
         """
         nz_new, rotator, is_identity = self._resolve_tilt_setup(V, theta_matrix)
         B = V.shape[0]
         device = self.device
 
         total_potential = torch.zeros((B, self.nxy, self.nxy), device=device)
-        # Note: unlike the other iterative models, projection sums slices in
-        # a commutative accumulation, so it does not apply the EWS curvature
-        # traversal order.
         indices = torch.arange(nz_new, device=V.device)
         y_start, x_start = self._roi_start(V)
 
         pbar = track(
             range(nz_new),
-            description="Projection (Iterative)",
+            description=description,
             transient=True,
             disable=not (self.progressbars),
         )
@@ -866,6 +939,20 @@ class IterativeScattering(L.LightningModule):
                     )
                 assert slices_block is not None
                 total_potential += slices_block[:, i % slice_batchsize]
+
+        return total_potential
+
+    def projection(
+        self, V: torch.Tensor, theta_matrix: torch.Tensor, slice_batchsize: int = 1
+    ) -> torch.Tensor:
+        """
+        Compute exit wave using iterative projection approximation on a transformed volume.
+        """
+        # A commutative sum of the slices, so, unlike the other iterative
+        # models, projection does not apply the EWS curvature traversal order.
+        total_potential = self._projected_potential(
+            V, theta_matrix, slice_batchsize, "Projection (Iterative)"
+        )
 
         total_complex = apply_amplitude_contrast(total_potential, alpha=self.alpha)
         exitwave = oversampled_exp(
@@ -1065,9 +1152,9 @@ class IterativeScattering(L.LightningModule):
             c = self._phase_scale(slice_sample)
             t = torch.exp(c * slice_sample) - 1
             F_i = self._get_propagator(float(nz_new - i))
-            total_scattered += ifft2(fft2(t) * F_i)
+            total_scattered += fft2(t) * F_i
 
-        exitwave = 1 + total_scattered
+        exitwave = 1 + ifft2(total_scattered)
         return exitwave
 
     def ctf(
@@ -1076,53 +1163,14 @@ class IterativeScattering(L.LightningModule):
         """
         Compute iterative projected potential (for CTF) with transformed sampling.
         """
-        nz_new, rotator, is_identity = self._resolve_tilt_setup(V, theta_matrix)
-        B = V.shape[0]
-        device = self.device
-
-        total_potential = torch.zeros((B, self.nxy, self.nxy), device=device)
-        # Note: like projection, this is a commutative sum, so it does not
-        # apply the EWS curvature traversal order.
-        indices = torch.arange(nz_new, device=V.device)
-        y_start, x_start = self._roi_start(V)
-
-        pbar = track(
-            range(nz_new),
-            description="CTF Projection (Iterative)",
-            transient=True,
-            disable=not (self.progressbars),
+        total_potential = self._projected_potential(
+            V,
+            theta_matrix,
+            slice_batchsize,
+            # Like projection, a commutative sum, so it does not apply the EWS
+            # curvature traversal order.
+            "CTF Projection (Iterative)",
         )
-
-        slices_block: torch.Tensor | None = None
-        for i in pbar:
-            if is_identity:
-                total_potential += self._fetch_volume_slices(
-                    V,
-                    indices[i : i + 1],
-                    is_identity,
-                    rotator,
-                    theta_matrix,
-                    nz_new,
-                    y_start,
-                    x_start,
-                    device,
-                )[:, 0]
-            else:
-                if i % slice_batchsize == 0:
-                    batch_end = min(i + slice_batchsize, nz_new)
-                    slices_block = self._fetch_volume_slices(
-                        V,
-                        indices[i:batch_end],
-                        is_identity,
-                        rotator,
-                        theta_matrix,
-                        nz_new,
-                        y_start,
-                        x_start,
-                        device,
-                    )
-                assert slices_block is not None
-                total_potential += slices_block[:, i % slice_batchsize]
 
         return 2 * self.sigma * self.pixel_size * total_potential
 
@@ -1148,6 +1196,17 @@ class IterativeScattering(L.LightningModule):
             If torch.Tensor, interpreted as affine matrix (B, 3, 4).
         slice_batchsize : int
             Number of slices to batch for sampling.
+        checkpoint_chunks : int or None
+            If set, run the slice loop in gradient-checkpointed chunks of this
+            many slices (see :meth:`multislice`). Default None, no
+            checkpointing.
+        absorption_source : torch.Tensor, optional
+            Absorption field in volts, same shape and geometry as `V`; when
+            given, the exit wave is computed by :meth:`multislice_absorptive`.
+        absorption_filter : callable, optional
+            Maps each sampled transverse slice of `absorption_source` to an
+            imaginary potential (see :meth:`multislice_absorptive`); requires
+            `absorption_source`.
         """
         if isinstance(pose, (int, float)) or (
             isinstance(pose, torch.Tensor) and pose.ndim == 0

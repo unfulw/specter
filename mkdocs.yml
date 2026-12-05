@@ -88,7 +88,18 @@ nav:
           - Inelastic scattering and energy filtering: tutorials/inelastic.md
           - Gradients through the forward model: tutorials/differentiable.md
           - Composing a forward model by hand: tutorials/custom-forward-model.md
+          - A tilt series from the engines: tutorials/tilt-series-engines.md
           - Building an ice library: tutorials/ice-library.md
+          - Short recipes:
+              - A potential from a PDB entry: tutorials/pdb-potential.md
+              - Single atoms in bright field: tutorials/single-atoms.md
+              - Inspecting an exit wave: tutorials/exit-wave.md
+              - The coincidence radius of a camera: tutorials/coincidence-radius.md
+              - Saving micrographs with a STAR file: tutorials/save-micrographs.md
+              - A transfer function of your own: tutorials/custom-transfer-function.md
+              - The four organelle kinds: tutorials/membrane-organelles.md
+              - Composing a membrane from primitives: tutorials/membrane-primitives.md
+              - A gallery of composed membranes: tutorials/membrane-gallery.md
       - Command-line guides:
           - Simulate:
               - Generate a particle stack: user-guide/particle-stack.md
@@ -98,13 +109,15 @@ nav:
           - Build:
               - Build a tomogram specimen: user-guide/build-tomogram.md
               - Using the ice cache: user-guide/ice-cache.md
+              - Render a potential map: user-guide/potential-map.md
           - Reconstruct:
               - Reconstruct a volume: user-guide/reconstruction.md
+              - Reconstruct a tomogram: user-guide/tomogram-reconstruction.md
+              - Align maps: user-guide/align-maps.md
           - Manage runs:
               - Configure a run: user-guide/configuration.md
               - Manage jobs: user-guide/jobs.md
               - Manage the PDB cache: user-guide/cache.md
-      - Example gallery: gallery.md
   - Theory:
       - Overview: concepts/index.md
       - Pipeline overview: concepts/pipeline-overview.md
@@ -119,8 +132,8 @@ nav:
               - Overview: concepts/cryoet-specimen/index.md
               - Membrane shape:
                   - Overview: concepts/membrane-shape/index.md
-                  - Spherical harmonics: concepts/membrane-shape/spherical-harmonics.md
-                  - Swept spline: concepts/membrane-shape/swept-spline.md
+                  - Geometry: concepts/membrane-shape/geometry.md
+                  - Organelle kinds: concepts/membrane-shape/organelles.md
               - Bilayer & transmembrane proteins: concepts/cryoet-specimen/bilayer.md
               - Filaments: concepts/cryoet-specimen/filaments.md
               - Microtubules: concepts/cryoet-specimen/microtubules.md
@@ -135,6 +148,7 @@ nav:
               - Rytov: concepts/scattering/rytov.md
               - Other modes: concepts/scattering/other-modes.md
               - Frozen plasmon (inelastic): concepts/scattering/frozen-plasmon.md
+          - Specimen deformation: concepts/specimen-deformation.md
           - Aberrations: concepts/aberrations.md
           - Detector: concepts/detector.md
   - Reference:
@@ -144,6 +158,7 @@ nav:
           - specter build: api/cli/build.md
           - specter reconstruct: api/cli/reconstruct.md
           - specter match: api/cli/match.md
+          - specter align: api/cli/align.md
           - specter convert: api/cli/convert.md
           - specter jobs: api/cli/jobs.md
           - specter cache: api/cli/cache.md
@@ -151,6 +166,7 @@ nav:
           - Overview: api/index.md
           - specter: api/specter.md
           - specter.aberrations: api/aberrations.md
+          - specter.alignment: api/alignment.md
           - specter.atom: api/atom.md
           - specter.ctf: api/ctf.md
           - specter.ghostbuster: api/ghostbuster.md

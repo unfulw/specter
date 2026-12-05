@@ -54,10 +54,10 @@ image.
 ## Fitting a map
 
 `Reconstructor` holds the map as a trainable tensor and each image's pose and
-transfer function as fixed buffers. A PyTorch Lightning `Trainer` feeds it
-batches of images, and every step simulates those images from the current
-map, compares them with the data, and updates the map. The callback keeps a
-copy of the map after every epoch:
+transfer function as fixed buffers. `fit` feeds it batches of images, and
+every step simulates those images from the current map, compares them with
+the data, and updates the map. The callback keeps a copy of the map after
+every epoch:
 
 ```python
 --8<-- "docs-figures/walkthrough/reconstruction.py:reconstruct"
@@ -143,7 +143,9 @@ the 0.5 threshold. The vertical rise at the far left is the first shell,
 discussed above.
 ///
 
-Ten epochs took the map from 7.7 Å to 5.1 Å, and it was still improving.
+The first epoch took the map to 4.23 Å and the second to 4.05 Å, at the
+4 Å Nyquist limit of 2 Å voxels; the eight that followed improved it by less
+than 0.01 Å, to 4.04 Å.
 The loss tells a different story. Each step's loss is the mean squared
 difference between the recorded and simulated counts per pixel. A map that
 reproduced every image exactly, apart from its shot noise, would leave a
@@ -160,12 +162,13 @@ The loss over training, per step and as a 50-step running mean, with the
 shot-noise variance of the data (dashed).
 ///
 
-The loss falls below the shot-noise variance at the end of the third epoch,
-which means the map has begun to reproduce the noise of the particular images
-it was trained on. The steps down at the epoch boundaries are the same
-effect: from the second epoch on, every image has been seen before. The FSC
-kept improving for the seven epochs after that, so the training loss alone
-cannot say when a reconstruction has finished. Without a model to compare against, the
+Averaged over an epoch, the loss falls below the shot-noise variance in the
+sixth epoch, which means the map has begun to reproduce the noise of the
+particular images it was trained on. The steps down at the epoch boundaries
+are the same effect: from the second epoch on, every image has been seen
+before. The FSC against the model had levelled off by the second epoch,
+while the loss kept falling for the eight that followed, so the training
+loss alone cannot say when a reconstruction has finished. Without a model to compare against, the
 half maps below are what to watch.
 
 ## Half maps
@@ -200,7 +203,9 @@ noise (Rosenthal & Henderson 2003): the full map's correlation with the
 truth is \(\sqrt{2\,\mathrm{FSC}_{1/2}/(1+\mathrm{FSC}_{1/2})}\), and a half-map
 FSC of 0.143 corresponds to 0.5 against the truth. That is why half maps are
 read at 0.143. Here the prediction follows the measured curve across the
-band, and the two thresholds give 5.05 Å and 5.11 Å.
+band, and neither curve crosses its threshold before Nyquist: the half-map
+FSC stays above 0.143 to the last shell, and the full map reaches 0.5
+against the model at 4.04 Å, the edge of the band.
 
 ## Real data
 

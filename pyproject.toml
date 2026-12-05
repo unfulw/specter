@@ -9,9 +9,8 @@ dependencies = [
     "click>=8.4.2",
     "connected-components-3d>=4.1.0",
     "cryosparc-tools>=5.0",
-    # GPU distance transforms for the spherical_harmonics membrane backend
-    # (specter.specimen.membrane) -- ~3x faster field generation end-to-end,
-    # and the path the membrane memory budgets are calibrated for. Marked
+    # GPU distance transforms for the membrane geometry
+    # (specter.specimen.membrane._geometry). Marked
     # off darwin because cupy-cuda12x publishes Linux and Windows wheels
     # only; specter still runs there, falling back to scipy's CPU transform
     # exactly as it does when no CUDA device is present at runtime.
@@ -20,7 +19,7 @@ dependencies = [
     # index below to match. Nothing in specter needs a specific CUDA
     # release -- see docs/installation.md, "Choosing a CUDA version". A
     # mismatch here is not fatal: the GPU transform warns once and falls
-    # back to scipy (see specimen/membrane/_field.py).
+    # back to scipy (see specimen/membrane/_geometry.py).
     "cupy-cuda12x>=13.0; sys_platform != 'darwin'",
     # Non-uniform FFTs (specter.nufft): exact point-group averaging evaluates a
     # volume's transform at rotated frequencies. cufinufft publishes Linux and
@@ -31,10 +30,13 @@ dependencies = [
     "finufft>=2.5",
     "gemmi>=0.7.3",
     "h5py>=3.14.0",
-    "lightning>=2.5.5",
     "matplotlib>=3.10.6",
     "mrcfile>=1.5.4",
     "numpy>=2.3.3",
+    # NVML's per-process device memory (specter.ghostbuster._memory): the
+    # only view of this process's cuFINUFFT allocations that another job on
+    # the same GPU does not move. Pure Python over the driver's libnvidia-ml.
+    "nvidia-ml-py>=12.0; sys_platform != 'darwin'",
     "pandas>=2.3.3",
     "plotly>=6.3.1",
     "psutil>=5.9",
@@ -44,6 +46,11 @@ dependencies = [
     "roma>=1.5.7",
     "scikit-image>=0.25.2",
     "scipy>=1.16.2",
+    # Triton (shipped with CUDA torch on Linux) imports setuptools when it
+    # compiles a kernel, but torch only lists setuptools for Python >= 3.12
+    # and uv venvs carry none. Without it the Triton ML-BOP ice kernels
+    # (ice/_mlbop_triton.py) fail to import and silently fall back to autograd.
+    "setuptools>=70; sys_platform == 'linux'",
     "starfile>=0.5.13",
     "torch>=2.5.0",
     # Upper bound is load-bearing, not caution: ctf/_legacy.py multiplies the
@@ -110,6 +117,7 @@ module = [
     "finufft.*",
     "ipywidgets.*",
     "mrcfile.*",
+    "pynvml.*",
     "pandas.*",
     "psutil.*",
     "requests.*",
@@ -118,6 +126,7 @@ module = [
     "starfile.*",
     "torchinterp1d.*",
     "tqdm.*",
+    "triton.*",
     "vesin_torch.*",
 ]
 ignore_missing_imports = true
@@ -169,7 +178,22 @@ markers = [
     "network: needs internet access (fetches structures from RCSB)",
 ]
 
+[tool.ruff.lint]
+# The default set plus the families that catch real defects in library code:
+# bugbear, blind `except`, stray `print` (library code reports through
+# `specter.logger`), stale `noqa`, legacy NumPy RNG and undocumented
+# parameters. B008 (calls in defaults) and B905 (`zip` without `strict=`)
+# are off: both flag established, deliberate idioms here.
+select = ["E4", "E7", "E9", "F", "B", "BLE", "T20", "RUF100", "NPY", "D417"]
+ignore = ["B008", "B905"]
+
 [tool.ruff.lint.per-file-ignores]
+# Scripts and tests print, use the legacy NumPy RNG their numbers
+# were drawn with, and carry no parameter docs; only the default rule set
+# applies to them.
+"docs-figures/**" = ["B", "BLE", "T20", "RUF100", "NPY", "D417"]
+"tools/**" = ["B", "BLE", "T20", "RUF100", "NPY", "D417"]
+"tests/**" = ["B028", "T20", "NPY002", "D417"]
 # A walkthrough script imports where its page first quotes the import, so
 # the code a reader sees on the page reads top to bottom, even when the
 # script's own plotting code imported the same module earlier.

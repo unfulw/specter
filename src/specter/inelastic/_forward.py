@@ -8,8 +8,9 @@ import torch
 from torch import nn
 
 from specter.scattering import IterativeScattering
-from specter.scattering._kernels import fourier_crop_xy
-from specter.microscope import Detector
+from specter.arrays import fourier_crop_xy
+from specter.arrays import center_crop
+from specter.detectors import Detector
 from ._exposure import ExposureStep, exposure_steps
 from ._specimen import PotentialState
 from ._spectrum import PlasmonFilter
@@ -112,13 +113,7 @@ class FrozenPlasmonForward(nn.Module):
             )
         if nxy is None or nxy == intensity.shape[-1]:
             return intensity
-        cy, cx = intensity.shape[-2] // 2, intensity.shape[-1] // 2
-        half = nxy // 2
-        return intensity[
-            ...,
-            cy - half : cy + half + (nxy % 2),
-            cx - half : cx + half + (nxy % 2),
-        ]
+        return center_crop(intensity, nxy, dim=(-2, -1))
 
     def forward(
         self,
@@ -185,9 +180,15 @@ class FrozenPlasmonForward(nn.Module):
             dose = intensity.new_full((len(intensity),), frame_doses[step.frame])
             radius = torch.full_like(dose, coincidence_radius)
 
+            # `detect` is called within the iteration that defines it, so the
+            # loop variables it closes over are this iteration's.
             def detect() -> torch.Tensor:
                 return self.detector.from_intensity(
-                    intensity, dose, radius, anisomag, nxy
+                    intensity,  # noqa: B023
+                    dose,  # noqa: B023
+                    radius,  # noqa: B023
+                    anisomag,
+                    nxy,
                 )
 
             if detector_seed is None:

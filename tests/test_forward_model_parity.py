@@ -53,7 +53,9 @@ def _inputs(n_particles: int = 4, box: int = 16):
     )
 
 
-def _simulate(inputs: dict, scattering_model: str, idx: torch.Tensor) -> torch.Tensor:
+def _simulate(
+    inputs: dict, scattering_model: str, idx: torch.Tensor, rotate_mode: str = "real"
+) -> torch.Tensor:
     """
     The forward model as `specter simulate` runs it, noiseless, Cc off.
 
@@ -69,13 +71,19 @@ def _simulate(inputs: dict, scattering_model: str, idx: torch.Tensor) -> torch.T
         Exposure(inputs["dose_per_angstrom"]),
         voltage=inputs["voltage"],
         batch_size=len(idx),
-        scatter=dict(scattering_model=scattering_model, alpha=inputs["alpha"]),
+        scatter=dict(
+            scattering_model=scattering_model,
+            alpha=inputs["alpha"],
+            rotate_mode=rotate_mode,
+        ),
         coherence=dict(cc=None),
         camera=dict(noise=None),
     ).array
 
 
-def _inverse(inputs: dict, scattering_model: str, **kwargs) -> Reconstructor:
+def _inverse(
+    inputs: dict, scattering_model: str, rotate_mode: str = "real", **kwargs
+) -> Reconstructor:
     """The same forward model as `specter reconstruct` builds it."""
     return Reconstructor(
         V=inputs["volume"],
@@ -87,21 +95,29 @@ def _inverse(inputs: dict, scattering_model: str, **kwargs) -> Reconstructor:
         dose_per_angstrom=inputs["dose_per_angstrom"],
         **kwargs,
         propagation=Propagation(
-            alpha=inputs["alpha"], scattering_model=scattering_model
+            alpha=inputs["alpha"],
+            scattering_model=scattering_model,
+            rotate_mode=rotate_mode,
         ),
     )
 
 
 @pytest.mark.parametrize("scattering_model", SCATTERING_MODELS)
-def test_forward_matches_between_simulator_and_inverse(scattering_model: str) -> None:
+# How the pose is interpolated is a modelling choice each side makes (the
+# simulators default to exact, the inverse to trilinear), so each is compared
+# with itself.
+@pytest.mark.parametrize("rotate_mode", ["real", "exact"])
+def test_forward_matches_between_simulator_and_inverse(
+    scattering_model: str, rotate_mode: str
+) -> None:
     """Identical inputs must give identical images through either entry point."""
     inputs = _inputs()
     idx = torch.arange(inputs["quaternions"].shape[0])
 
     torch.manual_seed(0)
-    simulated = _simulate(inputs, scattering_model, idx)
+    simulated = _simulate(inputs, scattering_model, idx, rotate_mode)
     torch.manual_seed(0)
-    inverted = _inverse(inputs, scattering_model).forward(idx)
+    inverted = _inverse(inputs, scattering_model, rotate_mode).forward(idx)
 
     assert simulated.shape == inverted.shape
     # Exact, not approximate: `Reconstructor` runs the simulators' chain
@@ -238,6 +254,25 @@ def test_tilt_forward_matches_between_simulator_and_inverse(
     nz, nxy = TILT_BOX
     pixel_size = 2.0
     volume = (ball3d(nxy, nxy / 3).float()[:nz] * 0.05).reshape(1, nz, nxy, nxy)
+    if scattering_model != "multislice":
+        # The inverse samples the single-scatter models on the Ewald surface,
+        # which keeps the Nyquist sphere, while the simulator's slice loop
+        # keeps the whole square band. A hard-edged ball holds enough power
+        # in the corners between the two to differ by 19% of the image's
+        # standard deviation, so these models are compared on a band-limited
+        # phantom: Gaussians, compact enough that nothing of them reaches the
+        # strip the simulator reflect-pads.
+        z, y, x = torch.meshgrid(
+            torch.arange(nz) - nz // 2,
+            torch.arange(nxy) - nxy // 2,
+            torch.arange(nxy) - nxy // 2,
+            indexing="ij",
+        )
+        volume = torch.zeros(nz, nxy, nxy)
+        for (cz, cy, cx), sigma in (((1, 1, -1), 1.5), ((-2, -1, 2), 1.8)):
+            r2 = (z - cz) ** 2 + (y - cy) ** 2 + (x - cx) ** 2
+            volume += torch.exp(-r2 / (2 * sigma**2))
+        volume = volume.reshape(1, nz, nxy, nxy)
     ctf_params = {
         "dfu": torch.full((1,), 12000.0),
         "dfv": torch.full((1,), 12000.0),
@@ -254,6 +289,7 @@ def test_tilt_forward_matches_between_simulator_and_inverse(
         micrograph_size=nxy,
         tilt=TiltGeometry(tilt_axis="y"),
         propagation=propagation,
+        interpolation="linear",  # as the inverse samples
         log=False,
     )
     waves = series.scatter(0)
@@ -330,6 +366,7 @@ def test_simulated_tilt_series_reconstructs_back_to_its_volume() -> None:
         tilt=TiltGeometry(tilt_axis="y"),
         propagation=Propagation(scattering_model="multislice", alpha=0.1),
         pad_volume=False,
+        interpolation="linear",  # as the inverse samples
         log=False,
     )
     dose_per_pixel = 2.0 * pixel_size**2

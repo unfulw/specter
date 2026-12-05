@@ -3,6 +3,7 @@ Tests for IceBank.
 """
 
 import pytest
+import numpy as np
 import torch
 
 from specter.arrays import soft_voxelize_coordinates
@@ -204,6 +205,75 @@ def test_icebank_generate_big_ice_shape_and_finite(
     assert torch.isfinite(ice).all()
 
 
+def test_icebank_big_ice_fills_a_rectangular_canvas_at_the_bulk_density(
+    tmp_path,
+) -> None:
+    """
+    A canvas longer in y than in x is tiled over its own footprint: every
+    molecule is counted once, so the count is the bulk density times the
+    volume, and it is the same in both halves of the long axis.
+    """
+    _make_cache_config(tmp_path, "config_000.pt", n=32, dx=1.0)
+    cache = IceBank(str(tmp_path), progressbars=False)
+
+    torch.manual_seed(3)
+    deltas = cache.generate_big_ice_deltas(n=(104, 40), nz=24, dx=1.0)
+    assert deltas.shape == (1, 24, 104, 40)
+    expected = ndensity_of_amorphous_ice * 40 * 104 * 24
+    assert float(deltas.sum()) == pytest.approx(expected, rel=0.05)
+    halves = deltas[0].sum(dim=(0, 2)).reshape(2, 52).sum(dim=1)
+    assert float(halves[0] / halves[1]) == pytest.approx(1.0, abs=0.08)
+
+
+def test_random_ice_fills_a_rectangular_volume_at_the_bulk_density() -> None:
+    """
+    A `RandomIcemaker` given a ``(ny, nx)`` grid draws the bulk density over the
+    whole box, and blends into an empty volume of that shape.
+    """
+    from specter.ice import RandomIcemaker, blend_ice_into_volume, resolve_icemaker
+
+    maker = resolve_icemaker("random", 2.0, nxy=(40, 16), nz=8, progressbars=False)
+    assert isinstance(maker, RandomIcemaker)
+    torch.manual_seed(0)
+    deltas = maker.generate_ice_deltas()
+    assert deltas.shape == (1, 8, 40, 16)
+    expected = ndensity_of_amorphous_ice * (16 * 40 * 8) * 2.0**3
+    assert float(deltas.sum()) == pytest.approx(expected, rel=0.01)
+    halves = deltas[0].sum(dim=(0, 2)).reshape(2, 20).sum(dim=1)
+    assert float(halves[0] / halves[1]) == pytest.approx(1.0, abs=0.1)
+
+    iced = blend_ice_into_volume(torch.zeros(1, 8, 40, 16), maker, 2.0)
+    assert iced.shape == (1, 8, 40, 16)
+    assert float(iced.mean()) > 0
+
+
+@pytest.mark.parametrize(
+    "size",
+    [(40, 16), [40, 16], np.array([40, 16]), torch.tensor([40, 16])],
+    ids=["tuple", "list", "array", "tensor"],
+)
+def test_a_grid_size_is_read_from_any_pair(size) -> None:
+    """A (ny, nx) pair is taken in whatever container holds it, and one
+    number, a NumPy integer included, is a square grid."""
+    from specter.ice._helpers import grid_yx
+
+    assert grid_yx(size) == (40, 16)
+    assert grid_yx(np.int64(16)) == (16, 16)
+    with pytest.raises(ValueError, match="grid size"):
+        grid_yx((8, 40, 16))
+    with pytest.raises(ValueError, match="grid size"):
+        grid_yx(16.5)  # type: ignore[arg-type]
+
+
+def test_blend_refuses_a_random_icemaker_built_for_another_grid() -> None:
+    """Random ice is drawn on the maker's own grid, which must be the volume's."""
+    from specter.ice import RandomIcemaker, blend_ice_into_volume
+
+    maker = RandomIcemaker(n=16, dx=2.0, nz=8)
+    with pytest.raises(ValueError, match="built for"):
+        blend_ice_into_volume(torch.zeros(1, 8, 24, 16), maker, 2.0)
+
+
 def test_icebank_generate_big_ice_deltas_noncubic_and_batched(tmp_path):
     _make_cache_config(tmp_path, "config_000.pt", n=32, dx=1.0)
     cache = IceBank(str(tmp_path), progressbars=False)
@@ -316,6 +386,7 @@ def test_build_ice_cache_names_configs_by_seed(tmp_path):
         device="cpu",
         seed_start=0,
         progressbars=False,
+        anneal_steps=(2, 2),
     )
 
     written = sorted(tmp_path.glob("config_*.pt"))
@@ -337,6 +408,7 @@ def test_build_ice_cache_names_configs_by_seed(tmp_path):
         device="cpu",
         seed_start=2,
         progressbars=False,
+        anneal_steps=(2, 2),
     )
 
     assert sorted(p.name for p in tmp_path.glob("*.pt")) == [
@@ -418,7 +490,13 @@ def test_build_one_ice_config_writes_fixed_point_coordinates(tmp_path):
     _load_config doesn't have to guess."""
     path = tmp_path / "config_000.pt"
     build_one_ice_config(
-        str(path), n=8, dx=1.0, n_steps=2, device="cpu", progressbars=False
+        str(path),
+        n=8,
+        dx=1.0,
+        n_steps=2,
+        device="cpu",
+        progressbars=False,
+        anneal_steps=(2, 2),
     )
 
     raw = torch.load(path, weights_only=False)
@@ -428,6 +506,8 @@ def test_build_one_ice_config_writes_fixed_point_coordinates(tmp_path):
     # bundled library uses.
     assert raw["wall_time"] > 0
     assert raw["n_steps_actual"] == 2
+    # The anneal is part of the recipe on record, at the budget it ran with.
+    assert raw["recipe"]["anneal"]["cool_steps"] == 2
 
 
 def test_bundled_ice_data_resolves_inside_the_package():
@@ -599,27 +679,30 @@ def test_ice_bank_crop_stays_on_bank_device():
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="needs a device for the host-canvas path"
 )
-def test_host_volume_blend_matches_whole_canvas_blend():
+@pytest.mark.parametrize("ny", [96, 160], ids=["square", "rectangular"])
+def test_host_volume_blend_matches_whole_canvas_blend(ny: int) -> None:
     """
     A host-resident volume blended slab by slab on the device equals the
     whole-canvas blend of the same draws, to float noise, including at the
-    z ends where the slab path wraps its context.
+    z ends where the slab path wraps its context. A volume longer in y than
+    in x, which a tomogram built for a tilt range is, takes both paths too.
     """
     dev = torch.device("cuda")
     n, nz, dx = 96, 70, 1.0
     bank = IceBank(device=dev, progressbars=False)
-    V0 = torch.zeros(1, nz, n, n)
+    V0 = torch.zeros(1, nz, ny, n)
     g = torch.Generator().manual_seed(1)
     for _ in range(8):
-        c = (torch.rand(3, generator=g) * torch.tensor([nz, n, n])).long()
+        c = (torch.rand(3, generator=g) * torch.tensor([nz, ny, n])).long()
         zs, ys, xs = [slice(max(0, int(ci) - 8), int(ci) + 8) for ci in c]
         V0[0, zs, ys, xs] += 10.0
 
     # Reference: the whole-canvas path, forced by putting V on the device.
     gen = torch.Generator().manual_seed(7)
     ice = bank.generate_big_ice(
-        n=n, dx=dx, nz=nz, batchsize=1, device=dev, generator=gen
+        n=(ny, n), dx=dx, nz=nz, batchsize=1, device=dev, generator=gen
     )
+    assert ice.shape == (1, nz, ny, n)
     ref = V0.to(dev) + ice * (1 - potential_occupancy(V0.to(dev), dx)).clamp(0, 1)
 
     # Slab path: V on the host, bank on the device, same draws, and a slab
@@ -636,7 +719,7 @@ def test_host_volume_blend_matches_whole_canvas_blend():
         return real(*a, **kw)
 
     bank.big_ice_positions = seeded_positions  # type: ignore[method-assign]
-    blend_mod._blend_ice_slabwise(new, bank, dx, slab_voxels=n * n * 16)
+    blend_mod._blend_ice_slabwise(new, bank, dx, slab_voxels=ny * n * 16)
     assert new.device.type == "cpu"
     diff = new.to(dev) - ref
     assert float(diff.abs().max()) < 1e-3 * float(ice.abs().max())
@@ -648,7 +731,10 @@ def test_host_volume_blend_matches_whole_canvas_blend():
     bank.big_ice_positions = real  # type: ignore[method-assign]
     out = blend_ice_into_volume(V0.clone(), bank, dx, inplace=True)
     assert out.device.type == "cpu"
-    assert float((out - V0).mean()) == pytest.approx(float(ice.mean()), rel=0.05)
+    # Another draw, so only statistically equal: the masked mean, since ice
+    # is only added outside V's occupancy (about 5% of this canvas).
+    expected = float((ref - V0.to(dev)).mean())
+    assert float((out - V0).mean()) == pytest.approx(expected, rel=0.02)
 
 
 @pytest.mark.parametrize("chunk", [3, 7, 64])

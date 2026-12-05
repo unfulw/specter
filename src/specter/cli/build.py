@@ -6,8 +6,10 @@ import rich_click as click
 
 from specter.config import (
     ICE_CACHE_HELP,
+    POTENTIAL_HELP,
     TOMOGRAM_HELP,
     IceCacheConfig,
+    PotentialConfig,
     TomogramConfig,
 )
 
@@ -28,7 +30,7 @@ from ._click_options import (
 _TOMOGRAM_GROUPS: list[tuple[str, list[str]]] = [
     (
         "Specimen",
-        ["voxel_size", "filler_occupancy_fraction"],
+        ["voxel_size", "filler_occupancy_fraction", "max_tilt_angle", "tilt_axis"],
     ),
     (
         "Filler tables",
@@ -84,9 +86,18 @@ _TOMOGRAM_GROUPS: list[tuple[str, list[str]]] = [
 
 _ICE_GROUPS: list[tuple[str, list[str]]] = [
     ("Library", ["n_configs", "n", "dx", "seed_start"]),
-    ("Optimisation", ["n_steps"]),
+    ("Optimisation", ["n_steps", "anneal_hold_steps", "anneal_cool_steps"]),
     ("Compute", ["device"]),
     ("Output", ["output_dir", "overwrite", "diagnostics"]),
+]
+
+_POTENTIAL_GROUPS: list[tuple[str, list[str]]] = [
+    ("Structure", ["pdb_source", "assembly"]),
+    ("Grid", ["voxel_size", "box"]),
+    ("Potential", ["scattering_factors", "use_deposited_bfactors"]),
+    ("Compute", ["device"]),
+    ("Output & job tracking", ["output_dir", "filename", "project", "job_id"]),
+    ("Advanced", ["pdb_cache_dir", "readd_hydrogens", "monomer_library_path"]),
 ]
 
 
@@ -123,6 +134,13 @@ def _ice_callback(config: str | None, **_overrides_raw: object) -> None:
     run_build_ice_cache(load_cli_config(IceCacheConfig, config))
 
 
+def _potential_callback(config: str | None, **_overrides_raw: object) -> None:
+    """Handle `specter build potential`."""
+    from specter.pipelines import run_build_potential
+
+    run_build_potential(load_cli_config(PotentialConfig, config))
+
+
 def build_build_group() -> click.RichGroup:
     """Build the `build` command group and its subcommands."""
     group = click.RichGroup(
@@ -139,7 +157,7 @@ def build_build_group() -> click.RichGroup:
             _tomogram_callback,
             help="Build a specimen tomogram from any combination of: one or "
             "more composited organic membranes (--config's TOML [[membrane]] "
-            "entries, each its own shape_backend), filament "
+            "entries, each an organelle kind), filament "
             "species scattered through it (--actin or [[filaments]]), and "
             "densely packed protein species (--config's [targets]/[filler] "
             "tables, region-gated to cytosol/lumen when a membrane is present). "
@@ -187,6 +205,24 @@ def build_build_group() -> click.RichGroup:
             "the result. A TOML config (--config) is loaded first when given, otherwise every setting takes its built-in default -- "
             "every flag below is optional and, if given, overrides one field of "
             "it.",
+        )
+    )
+    group.add_command(
+        build_config_command(
+            "potential",
+            PotentialConfig,
+            POTENTIAL_HELP,
+            _POTENTIAL_GROUPS,
+            _potential_callback,
+            help="Render the electrostatic potential of one atomic model "
+            "(--pdb_source, an accession code or a local .cif/.pdb) and save it "
+            "as .mrc, in volts, with the voxel size in the header: the model "
+            "alone, in vacuum, centred in a cubic box that is sized from the "
+            "structure unless --box is given. Use it as a reference map, a "
+            "template or an initial model. A TOML config (--config) is loaded "
+            "first when given, otherwise every setting takes its built-in "
+            "default -- every flag below is optional except --pdb_source and, "
+            "if given, overrides one field of it.",
         )
     )
     return group

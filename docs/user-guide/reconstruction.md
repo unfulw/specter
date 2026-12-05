@@ -14,9 +14,9 @@ particle`: the two names run the same command, so it answers to whichever
 one you or the docs use.
 
 This covers single-particle reconstruction. Cryo-ET tilt-series
-reconstruction (`TomogramGhostbuster`/`TomogramReconstructor`) exists in the
-Python API and mirrors the same `run`/`test_run` pattern, but is not yet
-wired into the CLI as `specter reconstruct tomogram`.
+reconstruction (`specter reconstruct tomogram`, and
+`TomogramGhostbuster`/`TomogramReconstructor` in the Python API) is described
+in [Reconstruct a tomogram](tomogram-reconstruction.md).
 
 ## Basic usage
 
@@ -149,10 +149,15 @@ without a model bias (Henderson et al. 2012; Scheres & Chen 2012).
 the split; `--halfset A` or `--halfset B` reconstructs one half alone, useful
 for a quick look at a single volume before committing to a paired run.
 
-The two halves run as separate worker processes: in parallel across
-devices when `--device` names at least two, sequentially on one device
-otherwise. Only the first two devices are ever used, since there are only
-two halves to run.
+The two halves run as separate worker processes. When `--device` names at
+least two devices, the halves run in parallel and divide the devices
+between them: half A takes every other device starting with the first, and
+half B the rest, so `--device 0,1` gives each half one GPU and
+`--device 0,1,2,3,4,5,6,7` gives A GPUs 0, 2, 4 and 6 and B GPUs 1, 3, 5
+and 7. An odd number of devices gives A one more than B. A half given
+several devices runs both stages data-parallel across them (see
+[Compute](#compute)), in a process group of its own, so the two halves
+never communicate. With one device the halves run sequentially.
 
 ### The converged solve
 
@@ -212,6 +217,41 @@ iterations. On EMPIAR-13202 at 100 kV (125,000 particles per half, a
 sixteen iterations, to $1 - \mathrm{FSC} \le 3 \times 10^{-6}$ in every band.
 An iteration costs about one Adam epoch. `--solver adam` keeps the Adam maps
 as the result.
+
+On several devices the solve is data-parallel. Every quantity an
+iteration takes from the particles (the gradient, the loss, the curvature
+probes and the line search's loss changes) is a sum over them, so each
+device sums a contiguous share of the particles against its own copy of the
+map, and the shares are summed across the devices before the
+conjugate-gradient update, which every device then takes identically. The
+map and each search direction are copied from the first device to the
+others before the particles see them, so the devices cannot drift apart by
+rounding. The result is the single-device solve's up to the order of the
+summation.
+
+`solver_batchsize` sets how many particles pass through the forward model
+at once, on each device. It changes speed and device memory, not the solution, since every
+iteration sums over all particles. The default, `"auto"`, predicts the
+largest batch that fits before the solve begins. It runs one gradient pass
+and the line search's two passes on a single batch, while holding as many
+map-sized arrays as an iteration holds, and measures the peak device memory.
+Probes at one and two particles give a first estimate, and a third probe at
+a quarter of that estimate gives the line $m(b) = m_0 + m_1 b$ through the
+peaks at two particles and at the third probe, which is solved for the
+largest $b$ with $m(b) \le 0.85\,F$, where $F$ is the free device memory.
+Memory does not grow linearly from the first particle to the second, so the
+line is drawn through the larger batches. Every pass is split into batches
+equal to within one particle, since a short last batch fragments PyTorch's
+memory cache and raises the peak above what the probe measured. The peak is read
+from the driver for this process (NVML), because cuFINUFFT, which evaluates
+the anisotropic-magnification warp, the exact rotation and the exact
+point-group average, allocates outside PyTorch, where PyTorch's own memory
+statistics do not see it. An integer fixes the batch. The prediction is made
+in advance because an allocation that fails inside cuFINUFFT leaves the
+CUDA context unusable, so the batch cannot be found by halving it after an
+out-of-memory error. Halving remains as a fallback for errors raised by
+PyTorch's allocator, which it can recover from. The batch reached and the
+fit are recorded in `job.json`.
 
 ### Sharing a reference between halves
 
@@ -280,10 +320,11 @@ model as `--fsc_ref`:
 ///caption
 The model the stack was simulated from and the average of the two
 half-maps, each projected along z, with the FSC curves up to the 5.85 Å
-Nyquist frequency. After five epochs on 500 particles per half, the
-half-maps correlate to 0.143 (Rosenthal & Henderson 2003) at 6.6 Å, the
-`resolution_gold_standard` that `job.json` records, and the average of the
-halves correlates with the model to 0.5 at 6.6 Å.
+Nyquist frequency. After five epochs on 500 particles per half and the
+converged solve, the half-maps correlate above 0.143 (Rosenthal & Henderson 2003) out to
+Nyquist, so the `resolution_gold_standard` that `job.json` records is
+`>Nyquist`, and the average of the halves correlates with the model to 0.5
+at 5.8 Å.
 ///
 
 Reconstruction records four resolution numbers per epoch in `job.json`:
@@ -327,20 +368,60 @@ list/show/diff CLI. `--project` and `--job_id` behave as documented there.
 ## Compute
 
 `--device` accepts `cpu`, `cuda`, `cuda:N`, a bare GPU index, or a
-comma-separated list (`0,1`), which trains across them via Lightning DDP,
-all-reducing gradients every step. For a gold-standard run, a
-comma-separated list instead splits the two halves across devices (see
-above) rather than sharding one half's batches across them. A
-multi-GPU device string with `--halfset A`, `B` or `all` requires an
-explicit `--job_id`: DDP re-runs the pipeline once per rank, and
-auto-numbering needs a single process to choose the job directory. A
-`gold` run does not need one, since its orchestrator opens the job once
-before spawning the halves. `--precision`
-controls Lightning's training precision (`16-mixed` by default, forced to
-`32` on CPU); `--num_workers` sets dataloader worker processes. It defaults
+comma-separated list (`0,1`), which trains data-parallel across them, one
+process per GPU. For a gold-standard run the list is first divided between
+the two halves (see [The gold-standard workflow](#the-gold-standard-workflow)),
+and each half is data-parallel across its share.
+
+`--batchsize` is the global batch: the particles in one optimisation step,
+whatever the number of devices. With `--batchsize 256` on four GPUs, each
+GPU takes 64 particles of every batch. The particle order is drawn once per
+epoch, as a single device draws it, and each batch is divided among the
+devices in contiguous shares that differ in size by at most one particle,
+so a short last batch can leave a device no particles. Each device weights
+its loss, a mean over its share, by the share's fraction of the batch, and
+the gradients are summed across the devices before the optimiser steps.
+The sum is the gradient of the whole batch's mean loss, so N devices take
+the same steps on the same particles as one device, up to floating-point
+rounding. Under `16-mixed`, the loss scaler's overflow check runs on the
+summed gradient, which is the same on every device, so all devices skip or
+take a step together. A device whose process dies (an out-of-memory kill,
+a failure while loading its share) stops the run within seconds, with an
+error naming the device and how its process ended; the other devices would
+otherwise wait for it until the group's 60-minute communication timeout.
+`--precision`
+sets the training precision (`16-mixed` by default, also `bf16-mixed` or
+`32`, forced to `32` on CPU); `--num_workers` sets dataloader worker processes. It defaults
 to `0`: the particle images are already resident in memory, so workers add
 process startup and interprocess transfers to each batch. You can still
 set it explicitly for a workload where workers help.
+
+`--micro_batchsize` bounds the device memory of one optimisation step
+without changing the step. Each batch is passed through the forward model
+and backpropagated that many particles at a time, every chunk's loss
+weighted by its share of the batch, and the optimisers step once on the
+accumulated gradient. The loss is a mean over particles, so the update
+equals that of the whole batch in one pass, to floating-point rounding;
+under several GPUs each device accumulates its share of the batch this way,
+each chunk weighted by its fraction of the global batch, and the gradients
+are summed across the devices once, after the last chunk. `auto` predicts
+the chunk on each device separately.
+A multislice gradient at a 300-pixel box needs about 2 GB of device memory
+per particle, so a batch of 256 does not fit in one pass on any current
+GPU. The default, `auto`, predicts the chunk on the first step from the
+measured peak device memory of small chunks, in the way `solver_batchsize`
+does, and halves it if PyTorch then runs out of memory, redoing that step.
+Over many steps PyTorch's cache of freed memory can grow to about 1.4 times
+the peak of a single step, which would leave no room for cuFINUFFT's own
+allocations. `auto` therefore takes the largest chunk whose peak, grown by
+that factor, still fits the free memory, and the cache is never emptied.
+This is faster than emptying the cache before every step with the largest
+chunk that fits once: at a 300-pixel box on an L40, a step took 1.10 to
+1.14 times less time under `multislice` (11 particles a chunk against 17)
+and 1.18 to 1.29 times less under trilinear `rytov` (74 against 113 or 86),
+with a peak 7 to 13 GiB lower. The cache is emptied before each step only
+when not even one particle leaves room for the growth. On the CPU the chunk
+is the whole batch. An integer fixes the chunk.
 
 Normalized particle stacks are converted to counts in bounded blocks,
 reusing their private storage. The conversion arithmetic and training
@@ -351,14 +432,43 @@ whole-command speed gains depend on the workload.
 
 ## Pose application
 
-`--rotate_mode surface` computes each particle's exit wave from the
-unrotated volume's transform, sampled on the posed Ewald surface with a
-non-uniform FFT, instead of rotating the volume with trilinear interpolation
-(`real`, the default, or `fourier`). It removes the interpolation error from
-the forward model and is faster per particle, for the `projection`,
-`firstborn`, `rytov` and `ctf` scattering models. It does not refine
-rotations, so it cannot be combined with `--lr_R`. See
+The scattering model selects how each particle's pose is applied, and
+`--rotate_mode` is needed only to override it. For the `projection`,
+`firstborn`, `rytov` and `ctf` models the pose is applied as `surface`: the
+exit wave is computed from the unrotated volume's transform, sampled on the
+posed Ewald surface with a non-uniform FFT. For `multislice` and
+`kinematic` it is `exact`: the volume is rotated through its transform at
+the rotated frequencies. Neither interpolates, so the forward model carries
+no interpolation error, and `surface` is also faster per particle than
+rotating the volume. Both carry gradients to the rotations and shifts,
+so `--lr_R` and `--lr_T` refine poses through whichever the model takes.
+`--rotate_mode real` or `fourier` selects trilinear interpolation
+explicitly. See
 [Sampling the Ewald surface](../concepts/conventions.md#sampling-the-ewald-surface).
+
+Under `exact` and `surface` the map is multiplied by a soft sphere before every pose is applied:
+1 out to 0.925 of half the box, then a cosine to 0 at 0.98 of it. An exact
+rotation is periodic, so density placed beyond the box's inscribed sphere
+re-enters the posed volume at the opposite face. Without the window the fit
+places noise in the box corners, where nothing in the data constrains it, and
+the rotation then adds that noise to the predicted images. On EMPIAR-10551
+(box 432, 5,000 particles per half, Rytov), the unwindowed fit held 4.1% of
+its energy beyond the window's flat region, against 1.1% with the window.
+Scored against the other half's images, it was worse by 20.8 nats per particle,
+and worse for 99.3% of the particles; its unmasked half-map FSC was 1.988 Å,
+against 1.871 Å. The written maps are the windowed ones, which the forward
+model saw. The converged solve draws its curvature probes inside the same
+window, so the prior's weight is measured where the data constrain the map.
+A run warns when `--fsc_mask` places more than 1% of its weight beyond the
+window's flat region, since the particle may then not fit the box.
+
+`surface` never forms the posed volume, but it brings corner density into the
+image in the same way. The image is sampled on the box's own frequency grid,
+so density projected past one edge returns at the opposite edge, and nothing
+is clipped along the beam. For corner density the two modes give the same
+image, and a reconstruction through either, windowed or not, is the same to
+four decimals, so the window applies to both. `real` and `fourier` are not
+windowed: they clip what leaves the box instead of wrapping it.
 
 ## Symmetry
 
@@ -409,7 +519,7 @@ The converged solve holds poses, shifts and defocus fixed. A run that sets
 `--lr_R`, `--lr_T` or `--lr_D` therefore keeps the Adam result and skips
 the solve, with a warning. The solve also runs only for `--halfset gold`,
 since its prior needs both halves; `--halfset A`, `B` and `all` stop after
-the Adam stage. Each half runs on one device.
+the Adam stage.
 
 The prior depends on the Adam half-maps' FSC, so it depends on the mask that
 FSC is measured in. Scaling every $\lambda(k)$ by a factor between 0.3 and 3

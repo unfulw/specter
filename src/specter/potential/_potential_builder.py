@@ -7,10 +7,10 @@ import logging
 import warnings
 from collections.abc import Callable
 from importlib import resources
-from typing import Sequence
+from typing import Any, Sequence
 
 import gemmi
-import lightning as L
+from .._device_module import DeviceModule
 import torch
 
 from ..arrays import (
@@ -102,7 +102,7 @@ def _cached_atomic_potential_kernel(
     return hit.clone()
 
 
-class PotentialBuilder(L.LightningModule):
+class PotentialBuilder(DeviceModule):
     """
     Module for building 3D electrostatic potential volumes from atomic coordinates.
 
@@ -298,9 +298,46 @@ class PotentialBuilder(L.LightningModule):
         self.parameterization = parameterization
         self.avgpool2d = torch.nn.AvgPool2d(self.ssf, stride=self.ssf)
         self.avgpool3d = torch.nn.AvgPool3d(self.ssf, stride=self.ssf)
-        if parameterization in ("kirkland", "lobato"):
+        # The kernels feed method='2d'/'3d' only, and cost grows as dx**3:
+        # they are supersampled to ~0.1 A over at least three voxels, 300^3
+        # samples per species at 10 A. Built on first use (see
+        # `_ensure_kernels`), so a builder used only with method='analytic',
+        # the default, never pays for them.
+        self._kernels_built = False
+        if parameterization == "shtyrov":
+            if self.atom_species is None:
+                self.atom_species = [None] * len(self.atomic_numbers)
+            self._prepare_shtyrov_groups()
+
+    def __getattr__(self, name: str) -> Any:
+        # Reading a kernel stack builds it, so the buffers stay public and
+        # in the state dict while their contents are made on demand.
+        if name in ("atomic_potentials_2d", "atomic_potentials_3d"):
+            if not self.__dict__.get("_kernels_built", True):
+                self._ensure_kernels()
+        return super().__getattr__(name)
+
+    def _ensure_kernels(self) -> None:
+        """Build the 2D/3D kernel stacks if no caller has yet."""
+        if self._kernels_built:
+            return
+        self._kernels_built = True
+        device = self.sR_3d.device
+        if self.parameterization in ("kirkland", "lobato"):
             self.get_2d_atomic_potentials()
         self.get_3d_atomic_potentials()
+        # Built on the host from the host-side tables; follow the module.
+        for name in ("atomic_potentials_2d", "atomic_potentials_3d"):
+            buf = self._buffers[name]
+            assert buf is not None
+            self._buffers[name] = buf.to(device)
+
+    def _save_to_state_dict(
+        self, destination: Any, prefix: str, keep_vars: bool
+    ) -> None:
+        # A state dict records the kernels, never the unfilled placeholders.
+        self._ensure_kernels()
+        super()._save_to_state_dict(destination, prefix, keep_vars)
 
     def get_2d_atomic_potentials(
         self, unique_elements: torch.Tensor | None = None
@@ -319,6 +356,7 @@ class PotentialBuilder(L.LightningModule):
         Potentials are supersampled and downsampled to main grid resolution.
         Results are stored in `self.atomic_potentials_2d`.
         """
+        self._kernels_built = True
         if unique_elements is None:
             unique_elements = self.unique_elements
         else:
@@ -366,10 +404,13 @@ class PotentialBuilder(L.LightningModule):
         None, it is treated as `[None] * len(atomic_numbers)`, i.e. every
         atom falls back to plain per-element Peng `c4322` factors.
         """
+        self._kernels_built = True
         if self.parameterization == "shtyrov" and self.atom_species is None:
             self.atom_species = [None] * len(self.atomic_numbers)
 
         if self.parameterization == "shtyrov":
+            if self.shtyrov_groups is None:
+                self._prepare_shtyrov_groups()
             self._get_3d_shtyrov_species_potentials()
             return
 
@@ -444,9 +485,28 @@ class PotentialBuilder(L.LightningModule):
             stacklevel=3,
         )
 
-    def _get_3d_shtyrov_species_potentials(self) -> None:
+    def _load_species_table(self) -> tuple[str, dict[str, torch.Tensor]]:
         """
-        Build 3D Shtyrov kernels grouped by bonded-species descriptor.
+        The Shtyrov species table: `shtyrov_params_path`, or the bundled
+        ``params_cat.json`` when it is None.
+
+        Returns
+        -------
+        params_path : str
+            The file read.
+        species_table : dict
+            As `specter.atom.load_shtyrov_species_parameters` returns it.
+        """
+        params_path = self.shtyrov_params_path
+        if params_path is None:
+            params_path = str(
+                resources.files("specter.atom_data").joinpath("params_cat.json")
+            )
+        return params_path, load_shtyrov_species_parameters(params_path)
+
+    def _prepare_shtyrov_groups(self) -> None:
+        """
+        Group the atoms by bonded-species descriptor for the Shtyrov kernels.
 
         Atoms whose `atom_species` entry is `None` or not present in the
         species parameter table fall back to a per-element, unbonded
@@ -456,14 +516,10 @@ class PotentialBuilder(L.LightningModule):
         aggregated warning (no atom is silently dropped). Populates
         `self.shtyrov_groups` (a list of `("species", name)` /
         `("element", z)` tags, one per row of `self.atomic_potentials_3d`)
-        for `forward` to consume.
+        for `forward` to consume, and `self._species_table`/
+        `self._params_path` for `_get_3d_shtyrov_species_potentials`.
         """
-        params_path = self.shtyrov_params_path
-        if params_path is None:
-            params_path = str(
-                resources.files("specter.atom_data").joinpath("params_cat.json")
-            )
-        species_table = load_shtyrov_species_parameters(params_path)
+        params_path, species_table = self._load_species_table()
 
         assert self.atom_species is not None
         matched = sorted(
@@ -504,7 +560,14 @@ class PotentialBuilder(L.LightningModule):
             ),
             persistent=False,
         )
+        self._species_table = species_table
+        self._params_path = params_path
 
+    def _get_3d_shtyrov_species_potentials(self) -> None:
+        """Build one 3D Shtyrov kernel per group in `self.shtyrov_groups`."""
+        assert self.shtyrov_groups is not None
+        species_table = self._species_table
+        params_path = self._params_path
         self.atomic_potentials_3d = torch.empty(
             len(self.shtyrov_groups),
             self.ssn // self.ssf,
@@ -601,12 +664,7 @@ class PotentialBuilder(L.LightningModule):
             return cached
 
         assert self.atom_species is not None
-        params_path = self.shtyrov_params_path
-        if params_path is None:
-            params_path = str(
-                resources.files("specter.atom_data").joinpath("params_cat.json")
-            )
-        species_table = load_shtyrov_species_parameters(params_path)
+        params_path, species_table = self._load_species_table()
 
         group_of_atom: list[str | tuple[str, int]] = [
             s if (s is not None and s in species_table) else ("elem", int(z))
@@ -814,6 +872,7 @@ class PotentialBuilder(L.LightningModule):
                 "method='analytic'."
             )
 
+        self._ensure_kernels()
         if conv_backend is None:
             conv_backend = self.conv_backend
         coordinates = coordinates.to(self.device)
@@ -836,6 +895,9 @@ class PotentialBuilder(L.LightningModule):
         groups: list[tuple[str, int | str]] = self.shtyrov_groups or [
             ("element", int(z)) for z in self.unique_elements
         ]
+        # `atomic_numbers` is a plain attribute that `.to()` does not move,
+        # while `_species_group_ids` is a buffer that it does.
+        atomic_numbers = self.atomic_numbers.to(self.device)
 
         with TqdmProgress(transient=True, disable=not self.progressbars) as progress:
             task = progress.add_task("Building element ...", total=len(groups))
@@ -849,7 +911,7 @@ class PotentialBuilder(L.LightningModule):
                 else:
                     assert isinstance(key, int)
                     label = str(atom_symbol(key))
-                    mask = self.atomic_numbers == key
+                    mask = atomic_numbers == key
                     if self.shtyrov_groups:
                         # A Peng fallback group takes only this element's
                         # UNMATCHED atoms: the matched ones were rendered by

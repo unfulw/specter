@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import starfile
+import specter.tilt
 import torch
 from cryosparc.dataset import Dataset
 
@@ -409,6 +410,24 @@ def test_tomogram_output_path_tracked_with_pinned_job_id(tmp_path: Path) -> None
     )
 
 
+def test_run_tilt_series_rejects_a_bad_config_before_building_its_tomogram(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The series' own config is checked first, not after the chained
+    tomogram build has run for minutes."""
+    import specter.pipelines._tiltseries as tiltseries
+
+    def no_build(_config: object) -> None:
+        raise AssertionError("the tomogram was built before validation")
+
+    monkeypatch.setattr(tiltseries, "run_build_tomogram", no_build)
+    config = TiltSeriesConfig(
+        deformation_picks_dir=str(tmp_path), device="cpu", output_dir=str(tmp_path)
+    )
+    with pytest.raises(ValueError, match="deformation_picks_dir"):
+        run_tilt_series(config, tomogram_config=_minimal_tomogram_config())
+
+
 def test_run_tilt_series_chained_tomogram_config_creates_two_separate_jobs(
     tmp_path: Path,
 ) -> None:
@@ -685,3 +704,326 @@ def test_run_micrograph_writes_clean_exit_waves_without_ice(tmp_path: Path) -> N
         with mrcfile.open(tmp_path / f"micrographs_clean_exitwave_{part}.mrcs") as m:
             clean = m.data.copy()
         assert np.array_equal(wave, clean)
+
+
+def test_run_tilt_series_moves_labelled_particles_rigidly(tmp_path: Path) -> None:
+    """
+    The label volume `specter build tomogram` writes beside a specimen is
+    picked up by a deformed series: the pick of a labelled particle is
+    written where the rigid motion at the particle's centre carries it,
+    which is not where the film's own field would.
+    """
+    import json
+
+    from scipy.spatial.transform import Rotation
+
+    nz, n, dx = 16, 48, 8.0
+    height, radius = 20.0, 400.0
+    torch.save(torch.rand(nz, n, n) * 0.01, tmp_path / "volume.pt")
+    labels = np.zeros((nz, n, n), dtype=np.uint16)
+    labels[4:8, 26:32, 30:36] = 3
+    with mrcfile.new(tmp_path / "volume_protein_labels.mrc") as m:
+        m.set_data(labels)
+    origin = np.array([n // 2, n // 2, nz // 2]) * dx
+    centre = (np.array([32.5, 28.5, 5.5]) - np.array([n // 2, n // 2, nz // 2])) * dx
+    at = centre + np.array([16.0, -8.0, 8.0])
+    picks = tmp_path / "picks"
+    picks.mkdir()
+    row = {"type": "orientedPoint", "location": dict(zip("xyz", at + origin))}
+    (picks / "thing-1.0_orientedPoint.ndjson").write_text(json.dumps(row) + "\n")
+    config = TiltSeriesConfig(
+        volume_path=str(tmp_path / "volume.pt"),
+        voxel_size=dx,
+        n_tilts=3,
+        dose_per_tilt=1.0,
+        ice_model="none",
+        noise_model="none",
+        scattering_model="projection",
+        deformation_model="dome",
+        deformation_height=height,
+        deformation_hole_radius=radius,
+        deformation_burst_dose=1e-3,
+        deformation_picks_dir=str(picks),
+        seed=0,
+        device="cpu",
+        output_dir=str(tmp_path / "out"),
+        filename="ts",
+    )
+    run_tilt_series(config)
+    out = tmp_path / "out"
+    assert json.loads((out / "ts_deformation.json").read_text())["rigid_bodies"] == 1
+
+    def carried(p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        q = 1.0 - (p[0] ** 2 + p[1] ** 2) / radius**2
+        w = height * q * q
+        w_x, w_y = (-4 * height * q * p[:2]) / radius**2
+        moved = np.array([p[0] - p[2] * w_x, p[1] - p[2] * w_y, p[2] + w])
+        return moved, Rotation.from_rotvec([w_y, -w_x, 0.0]).as_matrix()
+
+    landed, turn = carried(centre)
+    moved = json.loads(
+        (out / "ts_picks" / "tilt_000" / "thing-1.0_orientedPoint.ndjson").read_text()
+    )
+    got = np.array([moved["location"][k] for k in "xyz"]) - origin
+    np.testing.assert_allclose(got, landed + turn @ (at - centre), atol=1e-6)
+    assert np.abs(got - carried(at)[0]).max() > 0.05
+
+
+def test_run_tilt_series_writes_the_bend_each_tilt_imaged(tmp_path: Path) -> None:
+    """
+    A deformed series writes its full deflection, the fraction of it each
+    tilt saw, and the specimen's picks moved per tilt, all in the frame the
+    bend is defined in; checked against the dome's formula evaluated here.
+    """
+    import json
+    import math
+
+    nz, n, dx = 16, 32, 4.0
+    height, radius, offset = 20.0, 400.0, (-60.0, 20.0)
+    volume_path = tmp_path / "volume.pt"
+    torch.save(torch.rand(nz, n, n) * 0.01, volume_path)
+    picks = tmp_path / "picks"
+    picks.mkdir()
+    origin = np.array([n // 2, n // 2, nz // 2]) * dx
+    at = origin + np.array([40.0, -12.0, 20.0])  # above the midplane, on the flank
+    row = {
+        "type": "orientedPoint",
+        "location": dict(zip("xyz", at.tolist(), strict=True)),
+        "xyz_rotation_matrix": np.eye(3).tolist(),
+        "path": [dict(zip("xyz", at.tolist(), strict=True))],
+    }
+    (picks / "thing-1.0_orientedPoint.ndjson").write_text(json.dumps(row) + "\n")
+    config = TiltSeriesConfig(
+        volume_path=str(volume_path),
+        voxel_size=dx,
+        n_tilts=3,
+        dose_per_tilt=1.0,
+        ice_model="none",
+        noise_model="none",
+        scattering_model="projection",
+        deformation_model="dome",
+        deformation_height=height,
+        deformation_hole_radius=radius,
+        deformation_hole_offset=list(offset),
+        deformation_picks_dir=str(picks),
+        seed=0,
+        device="cpu",
+        output_dir=str(tmp_path / "out"),
+        filename="ts",
+    )
+    run_tilt_series(config)
+    out = tmp_path / "out"
+
+    def dome(x: float, y: float) -> tuple[float, float, float]:
+        x, y = x - offset[0], y - offset[1]
+        q = max(1.0 - (x * x + y * y) / radius**2, 0.0)
+        return (
+            height * q * q,
+            -4 * height * q * x / radius**2,
+            -4 * height * q * y / radius**2,
+        )
+
+    with mrcfile.open(out / "ts_deflection.mrc") as m:
+        deflection = m.data[0].astype(np.float64)
+    iy, ix = 5, 22
+    expected = dome((ix - n // 2) * dx, (iy - n // 2) * dx)[0]
+    assert deflection[iy, ix] == pytest.approx(expected, rel=1e-5)
+
+    record = json.loads((out / "ts_deformation.json").read_text())
+    assert record["origin_voxel_zyx"] == [nz // 2, n // 2, n // 2]
+    for i, tilt in enumerate(record["tilts"]):
+        dose = i * 1.0 + 0.5
+        fraction = -math.expm1(-dose / 2.0)
+        assert tilt["fraction"] == pytest.approx(fraction)
+        moved = json.loads(
+            (out / "ts_picks" / f"tilt_{i:03d}" / "thing-1.0_orientedPoint.ndjson")
+            .read_text()
+            .splitlines()[0]
+        )
+        x, y, z = at - origin
+        w, w_x, w_y = dome(x, y)
+        truth = origin + np.array(
+            [x - fraction * z * w_x, y - fraction * z * w_y, z + fraction * w]
+        )
+        got = np.array([moved["location"][k] for k in "xyz"])
+        np.testing.assert_allclose(got, truth, atol=1e-6)
+        np.testing.assert_allclose(
+            [moved["path"][0][k] for k in "xyz"], truth, atol=1e-6
+        )
+        rotation = np.array(moved["xyz_rotation_matrix"])
+        # A vertical line turns with the slope: its top moves by -dw/dx per A.
+        np.testing.assert_allclose(
+            rotation[:2, 2], [-fraction * w_x, -fraction * w_y], rtol=1e-3
+        )
+
+
+def test_unseeded_tomogram_builds_differ_and_are_repeatable(tmp_path: Path) -> None:
+    """With no seed, `run_build_tomogram` draws one from the global stream: two
+    runs place their beads differently, and after the same `specter.seed` they
+    place them identically."""
+    import specter
+    from specter.config import TomogramConfig
+
+    def picks(name: str) -> str:
+        run_build_tomogram(
+            TomogramConfig(
+                target_shape=[16, 48, 48],
+                voxel_size=10.0,
+                beads=[{"radius": 30.0, "n_copies": 3}],
+                device="cpu",
+                output_dir=str(tmp_path / name),
+            )
+        )
+        (pick_file,) = (tmp_path / name).glob("gold-bead*_point.ndjson")
+        return pick_file.read_text()
+
+    assert picks("a") != picks("b")
+    specter.seed(5)
+    first = picks("c")
+    specter.seed(5)
+    assert picks("d") == first
+
+
+@pytest.mark.parametrize(
+    ("make_config", "run", "job_type", "target"),
+    [
+        (_tracked_micrograph_config, run_micrograph, "micrographs", "Field.draw"),
+        (
+            _tracked_tilt_series_config,
+            run_tilt_series,
+            "tiltseries",
+            "TiltSeries.scatter",
+        ),
+    ],
+    ids=["micrograph", "tilt_series"],
+)
+def test_a_run_failing_in_generation_is_recorded_as_failed(
+    tmp_path: Path, monkeypatch, make_config, run, job_type: str, target: str
+) -> None:
+    """The job opens before generation, so a crash there leaves a `failed`
+    record rather than no record at all."""
+    import json
+
+    import specter.imaging as imaging
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("generation failed")
+
+    cls, method = target.split(".")
+    monkeypatch.setattr(getattr(imaging, cls), method, fail)
+    with pytest.raises(RuntimeError, match="generation failed"):
+        run(make_config(tmp_path))
+    job = json.loads(
+        (tmp_path / "apoferritin" / job_type / "J001" / "job.json").read_text()
+    )
+    assert job["status"] == "failed"
+    assert "generation failed" in job["error"]
+
+
+def test_seeded_tomograms_do_not_reuse_a_neighbouring_seed(tmp_path: Path) -> None:
+    """Tomogram 2 of a seed-7 run is not the seed-8 tomogram: each tomogram's
+    seed is derived from the run's, not offset from it."""
+    from specter.config import TomogramConfig
+
+    def bead_picks(name: str, seed: int, n_tomograms: int, sub: str = "") -> str:
+        run_build_tomogram(
+            TomogramConfig(
+                target_shape=[16, 48, 48],
+                voxel_size=10.0,
+                beads=[{"radius": 30.0, "n_copies": 3}],
+                device="cpu",
+                seed=seed,
+                output_dir=str(tmp_path / name),
+            ),
+            n_tomograms=n_tomograms,
+        )
+        (picks,) = (tmp_path / name / sub).glob("gold-bead*_point.ndjson")
+        return picks.read_text()
+
+    second_of_seven = bead_picks("seven", 7, 2, sub="0002")
+    assert second_of_seven != bead_picks("eight", 8, 1)
+    assert second_of_seven == bead_picks("seven_again", 7, 2, sub="0002")
+
+
+def test_volume_field_of_view_round_trips_through_the_mrc_header(
+    tmp_path: Path,
+) -> None:
+    from specter.pipelines._tomogram import _write_volume_mrc
+    from specter.specimen import field_of_view_label, volume_field_of_view
+
+    array = np.zeros((4, 6, 10), dtype=np.float32)
+    plain, wide = str(tmp_path / "plain.mrc"), str(tmp_path / "wide.mrc")
+    _write_volume_mrc(plain, array, 4.0)
+    _write_volume_mrc(wide, array, 4.0, label=field_of_view_label((6, 8)))
+    assert volume_field_of_view(plain) is None
+    assert volume_field_of_view(wide) == (6, 8)
+    torch.save(torch.zeros(4, 6, 10), tmp_path / "volume.pt")
+    assert volume_field_of_view(str(tmp_path / "volume.pt")) is None
+
+
+def test_run_tilt_series_images_a_widened_tomogram_at_its_field_of_view(
+    tmp_path: Path,
+) -> None:
+    """A tomogram built with max_tilt_angle is wider than `target_shape`, and
+    a tilt series given no image size images the field of view it was built
+    around, about the series' own tilt axis. Random ice fills the
+    rectangular volume."""
+    tomogram_config = _minimal_tomogram_config(
+        max_tilt_angle=30.0, tilt_axis="y", output_dir=str(tmp_path)
+    )
+    config = TiltSeriesConfig(
+        voxel_size=tomogram_config.voxel_size,
+        min_tilt_angle=-30,
+        max_tilt_angle=30,
+        n_tilts=3,
+        tilt_axis="x",
+        n_frames=1,
+        ice_model="random",
+        noise_model="none",
+        detector_model="none",
+        scattering_model="ctf",
+        device="cpu",
+        output_dir=str(tmp_path),
+    )
+    run_tilt_series(config, tomogram_config=tomogram_config)
+
+    with mrcfile.open(tmp_path / "tomogram.mrc", header_only=True) as mrc:
+        shape = (int(mrc.header.nz), int(mrc.header.ny), int(mrc.header.nx))
+    assert shape == specter.tilt.volume_shape_for_tilt((24, 48, 48), 30.0, "x")
+    with mrcfile.open(tmp_path / "tilt_series.mrcs", header_only=True) as mrc:
+        assert (int(mrc.header.ny), int(mrc.header.nx)) == (48, 48)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_a_gpu_tilt_series_blends_its_ice_on_the_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The tilt series hands the series an ice library on the compute device,
+    so its host volume is blended slab by slab there. Resolved on the host,
+    the library ran the whole canvas on the CPU: 521 of the 784 s of a
+    61-tilt series at 5 A.
+    """
+    from specter.ice import _blend
+
+    calls: list[int] = []
+    slabwise = _blend._blend_ice_slabwise
+    monkeypatch.setattr(
+        _blend,
+        "_blend_ice_slabwise",
+        lambda *a, **k: calls.append(1) or slabwise(*a, **k),
+    )
+    volume_path = tmp_path / "volume.pt"
+    torch.save(torch.rand(8, 24, 24) * 0.01, volume_path)
+    config = TiltSeriesConfig(
+        volume_path=str(volume_path),
+        voxel_size=4.0,
+        n_tilts=2,
+        ice_model="gd",
+        noise_model="none",
+        device="cuda",
+        output_dir=str(tmp_path / "out"),
+        filename="ts",
+    )
+    run_tilt_series(config)
+    assert calls

@@ -175,6 +175,24 @@ def test_compute_energy_with_cache_matches_fresh_search_and_rebuilds_on_drift():
     assert torch.isfinite(e0["E_total"])
 
 
+def test_neighbor_cache_rebuilds_for_a_new_cell_or_system():
+    """A cache reused with another cell or atom count rebuilds rather than
+    returning the old pairs, whose periodic shifts belong to the old cell."""
+    model = MLBOP(device="cpu")
+    pos = _random_water(120, 14.0, seed=1)
+    cache = NeighborListCache(skin=1.0)
+    model.compute_energy(pos, box_size=14.0, pbc=True, neighbor_cache=cache)
+
+    cached = model.compute_energy(pos, box_size=13.0, pbc=True, neighbor_cache=cache)
+    fresh = model.compute_energy(pos, box_size=13.0, pbc=True)
+    assert cache.rebuilds == 2
+    torch.testing.assert_close(cached["E_total"], fresh["E_total"])
+
+    fewer = pos[:100]
+    model.compute_energy(fewer, box_size=13.0, pbc=True, neighbor_cache=cache)
+    assert cache.rebuilds == 3
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize(
     ("dtype", "compute_dtype"),
@@ -396,3 +414,23 @@ def test_optimize_returns_float32_positions_from_float64_parameters():
     gd.optimize(n_steps=2, record_every=1, tol=None, max_iter=3, prerelax_steps=1)
     assert gd.positions.dtype == torch.float32
     assert float(gd.positions.abs().max()) <= gd.box_x / 2 + 1e-6
+
+
+def test_anneal_lowers_the_energy_and_keeps_atoms_in_the_cell():
+    torch.manual_seed(0)
+    gd = GradientSKIcemaker(n=24, dx=1.0, device="cpu", progressbars=False)
+    gd.init_random()
+    pos = gd.positions.clone().requires_grad_(True)
+    gd._prerelax(pos, steps=5, neighbor_cache=NeighborListCache())
+    gd.positions = pos.detach()
+    relaxed = gd.mlbop_energy()["E_per_atom"]
+    n_atoms = gd.positions.shape[0]
+
+    result = gd.anneal(hold_steps=20, cool_steps=80, prerelax_steps=0, quench_steps=5)
+
+    assert gd.positions.shape == (n_atoms, 3)
+    assert gd.positions.dtype == torch.float32
+    assert torch.isfinite(gd.positions).all()
+    assert float(gd.positions.abs().max()) <= gd.box_x / 2 + 1e-6
+    assert result["E_per_atom"] < relaxed
+    assert result["wall_time"] > 0

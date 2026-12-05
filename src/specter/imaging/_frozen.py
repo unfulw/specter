@@ -13,12 +13,15 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .._defaults import CC_MM, DELTA_I_I, DELTA_V_V, ENERGY_SPREAD_EV
 from ..aberrations import FocalSpread
-from ..aberrations._functions import defocus_midplane_shift
+from ..arrays import padded_nxy
+from ..aberrations import defocus_midplane_shift
 from ..constants import energy_to_wavelength
 from ..detectors import detector_mtf, dqe0_for_detector
-from ..microscope import Detector
-from ..options import EwaldSphereSign, NoiseModel
+from ..detectors import Detector
+from ..aberrations import resolve_phase_plate
+from ..options import EwaldSphereSign, NoiseModel, PhasePlate
 from ..scattering import IterativeScattering
 from . import _stages as stages
 from ._data import CTF, per_image
@@ -71,10 +74,12 @@ def simulate_frozen(
     klim: float | None = None,
     ews_curvature_sign: EwaldSphereSign = "negative",
     convergence_angle: float | None = None,
-    cc: float | None = 2.7,
-    energy_spread: float = 0.7,
-    deltaV_V: float = 0.06e-6,
-    deltaI_I: float = 0.01e-6,
+    phase_plate: PhasePlate = "ideal",
+    phase_plate_cuton: float | None = None,
+    cc: float | None = CC_MM,
+    energy_spread: float = ENERGY_SPREAD_EV,
+    deltaV_V: float = DELTA_V_V,
+    deltaI_I: float = DELTA_I_I,
     detector: str | None = None,
     noise: NoiseModel | None = "poisson",
     coincidence_radius: float = 0.0,
@@ -107,8 +112,9 @@ def simulate_frozen(
         Frozen states per frame, and the dose received before the movie.
     pad_fft, oversample, klim, ews_curvature_sign
         As `Propagation`.
-    convergence_angle
-        As :meth:`~specter.imaging.ExitWave.apply_ctf`.
+    convergence_angle, phase_plate, phase_plate_cuton
+        As :meth:`~specter.imaging.ExitWave.apply_ctf`; the laser phase plate
+        is not available here.
     cc, energy_spread, deltaV_V, deltaI_I
         As :meth:`~specter.imaging.ExitWave.intensity`; the focal spread is
         summed over in every frame.
@@ -133,7 +139,10 @@ def simulate_frozen(
     """
     from ..inelastic import FrozenPlasmonForward
 
-    pad_nxy = nxy + (nxy // 2) * 2 if pad_fft else nxy
+    phase_plate, phase_plate_cuton = resolve_phase_plate(
+        phase_plate, phase_plate_cuton, None
+    )
+    pad_nxy = padded_nxy(nxy, pad_fft)
     scattering = IterativeScattering(
         pad_nxy,
         voxel_size,
@@ -193,6 +202,8 @@ def simulate_frozen(
             "legacy",
             None,
             str(wave.device),
+            phase_plate,
+            phase_plate_cuton,
         )
         return stages.aberrate(wave, engine, params, oversample, pad_nxy)
 

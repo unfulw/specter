@@ -143,8 +143,14 @@ unchanged, matching every `scattering_model` except `"ctf"`, which
 returns a real-valued exit wave with no absorptive component of its own.
 Amplitude contrast has nowhere else to live, so `Aberration` folds it
 into \(\chi\) via `specimen_absorption=False`. `"linear"` instead takes the
-real part of the aberrated field, matching `Scattering.ctf`'s projected
-potential input -- a weak-phase-object, linear-in-potential image
+negated real part of the aberrated field, matching `Scattering.ctf`'s projected
+potential input. The sign follows from the convention: \(\chi\) is negative for
+underfocus, so with the \(\arccos\alpha\) offset
+\(\mathrm{Re}[e^{-i\chi'}] = \cos(\gamma - \arccos\alpha)\) with
+\(\gamma = -\chi\), the negative of the weak-phase CTF
+\(-\sqrt{1-\alpha^2}\sin\gamma - \alpha\cos\gamma\). Negated, a weak object
+images with the same contrast under `"ctf"` as under every other
+`scattering_model`. The model is a weak-phase-object, linear-in-potential image
 formation model (Erickson & Klug 1971), as opposed to `"nonlinear"`'s full wave-optics
 propagation (`image = |exitwave|^2` is nonlinear in the specimen
 potential; `image = 1 + 2 \cdot \mathrm{CTF} \otimes \mathrm{potential}` is
@@ -249,9 +255,20 @@ apply it to the specimen's three-dimensional potential before the
 solvent is added (`"specimen"`, `potential.apply_dose_damage`), as a radial
 envelope in 3D Fourier space. By the projection-slice theorem this is the same
 filter on the projected specimen, but the ice blended in afterwards is left
-undamaged, with occupancy read from the undamaged specimen: the envelope
-conserves the potential's integral while spreading it, and a molecule does not
-displace less water for having been irradiated. The distinction is measurable.
+undamaged. A particle in ice is imaged through its potential less that of the
+water it displaces, and the critical exposures of Grant & Grigorieff (2015)
+were measured on that contrast, so the envelope acts on the contrast. A
+particle stack filters the occupancy that weights the ice with the specimen's
+own envelope, which conserves the volume of water displaced. Micrographs and
+tilt series filter the specimen less the mean potential of the ice it
+displaces, and restore that mean afterwards, which gives the same contrast at
+low resolution without a second occupancy per exposure. With the envelope on
+the potential
+alone the displaced water keeps its full depth, and at low resolution, where
+the two nearly cancel, the contrast fades several times faster than measured:
+a 70S ribosome at 40 e⁻/Å² kept 0.62 of its amplitude between 50 and 33 Å,
+where the envelope is 0.92, and 0.78 with the occupancy filtered. That the
+solvent itself is not damaged is measurable.
 On raw EER movies of EMPIAR-11461 (Harder et al. 2023) and EMPIAR-11377
 (Fromm et al. 2023), the power of the 3.7 Å
 water ring per fraction is constant to within about 10 % across 40 to
@@ -447,17 +464,15 @@ per-particle quantity; `"legacy"` has no equivalent.
   CryoSPARC `.cs` file carries tetrafoil, and silently ignoring it would give
   a plausible image at the wrong transfer function. A zero-valued term is
   accepted, since it has no effect either way.
-- **`torch_ctf` never receives `alpha`, and reads `specimen_absorption`
-  differently.** `ExitWave.apply_ctf` passes neither to
-  `LegacyAberrationAdapter`, so under that backend amplitude contrast is absent
-  from the transfer function whatever the config sets. The two engines also
-  disagree on what `specimen_absorption=False` means: `Aberration` adds
-  \(-\arccos\alpha\) to \(\chi\), which at \(\alpha=0\) is a
-  \(-\pi/2\) rotation turning a cosine-type transfer into the sine-type one
-  a phase-contrast CTF needs, while `TransferFunction` only zeroes a *nonzero*
-  `amplitude_contrast` and so does nothing at \(\alpha=0\). The `"legacy"`
-  path is unaffected: `_init_optics` passes both to `Aberration`, and every
-  shipped config sets `alpha = 0.1`.
+- **`torch_ctf` and `Aberration` place amplitude contrast differently.**
+  For the linear model `ExitWave.apply_ctf` passes \(\alpha\) to both, but
+  `Aberration` adds \(\arccos\alpha\) to \(\chi\) while torch-ctf's complex
+  CTF is \(e^{-i(\chi - \arcsin\alpha)}\), \(i\) times the former. Each
+  therefore reads the weak-phase contrast off a different part of the
+  aberrated field (negated real part for `Aberration`, negated imaginary part
+  for `TransferFunction` under `specimen_absorption=False`), and the two give
+  the same image. Under `specimen_absorption=True` neither applies an offset
+  and both take the negated real part.
 - **`torch_ctf` has no native-units entry point.** A caller with
   parameters already in torch-ctf's own units, or in RELION's convention,
   can only reach `CTFParameters` by constructing it directly; there is no

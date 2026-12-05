@@ -1,8 +1,7 @@
 """Particle-stack generation pipeline: `ParticleStackConfig` in, .mrcs + .star out.
 
-Moved here from `demo-scripts/generate_particle_stack.py` so the logic is a real,
-importable function instead of being trapped inside a script's ``main()`` -- callable
-from `specter.cli`, from plain Python, or from a notebook, with identical behavior.
+An importable function behind `specter simulate particles`, callable from
+`specter.cli`, from plain Python, or from a notebook, with identical behavior.
 """
 
 from __future__ import annotations
@@ -19,16 +18,18 @@ import torch
 
 import specter
 from specter import rotations
-from specter.arrays import compute_nz
+from specter.arrays import compute_nz, padded_nxy
 from specter.config import ParticleStackConfig, validate_config
 from specter.ice import IceBank, RandomIcemaker, resolve_icemaker
 from specter.image import normalize_particles
 from specter.imaging import CTF, Exposure, Poses, Specimen, Structure
+from specter.imaging._data import sample_uniform
 from specter.imaging._stages import read_dose_weights
 from specter.io import (
     create_particle_starfile,
     extract_parameters_from_csfile,
     extract_parameters_from_starfile,
+    read_orientations,
 )
 from specter.memory import (
     available_memory_bytes,
@@ -41,7 +42,6 @@ from specter.devices import parse_device, resolve_available_device
 from specter.settings import (
     Camera,
     Crowding,
-    Envelopes,
     Ice,
     Propagation,
     bundle_from_config,
@@ -49,6 +49,10 @@ from specter.settings import (
 from specter.progress import console, section, track
 
 from ._common import (
+    _Microscope,
+    _absorption_alpha,
+    _ice_model,
+    _n_frames,
     _crowd_min_distance,
     _mm_to_angstrom,
     _print_total_time,
@@ -56,7 +60,6 @@ from ._common import (
     _HostStack,
     _save_exitwave_pair,
     _tracked_output_dir,
-    _uniform_sample,
 )
 
 
@@ -161,9 +164,9 @@ def run_particle_stack(config: ParticleStackConfig) -> None:
     config : ParticleStackConfig
         Fully-resolved run configuration, e.g. from
         :func:`specter.config.load_config`, or constructed directly in
-        Python. Poses, defocus, dose, coincidence radius, and potential
-        scale are all randomly sampled per particle from the ranges given
-        in ``config``, unless ``config.cs_path``/``config.star_path`` points
+        Python. Poses, defocus, dose, and coincidence radius are all
+        randomly sampled per particle from the ranges given in ``config``,
+        unless ``config.cs_path``/``config.star_path`` points
         at a real dataset to take poses and CTF from instead.
 
     Notes
@@ -178,6 +181,15 @@ def run_particle_stack(config: ParticleStackConfig) -> None:
             "run_particle_stack: cs_path and star_path can't both be set -- "
             "pass exactly one dataset to take poses/CTF from, or neither to "
             "sample them synthetically."
+        )
+    if config.orientation_distribution_path is not None and (
+        config.cs_path is not None or config.star_path is not None
+    ):
+        raise ValueError(
+            "run_particle_stack: orientation_distribution_path can't be set "
+            "with cs_path or star_path. Those copy every particle's pose from "
+            "the dataset; orientation_distribution_path samples new poses "
+            "from a dataset's viewing directions."
         )
 
     validate_config(config)
@@ -205,11 +217,22 @@ def run_particle_stack(config: ParticleStackConfig) -> None:
     n, quats, translations, ctf_params, anisomag = _sample_poses_and_ctf(
         config, dataset_particles, cs_angstrom
     )
-    dose = _uniform_sample(config.dose, n)
-    coincidence_radius = _uniform_sample(config.coincidence_radius, n)
-    n_frames = (
-        config.n_frames if config.n_frames is not None else int(dose.mean().item())
-    )
+    dataset_path = config.cs_path or config.star_path
+    if dataset_path is not None:
+        console.print(
+            f"  Poses and CTF: copied particle for particle from {dataset_path}"
+        )
+    elif config.orientation_distribution_path is not None:
+        console.print(
+            "  Orientations: viewing directions resampled from "
+            f"{config.orientation_distribution_path}, random in-plane angle; "
+            "shifts and CTF sampled from the config"
+        )
+    else:
+        console.print("  Orientations: uniform; shifts and CTF sampled from the config")
+    dose = sample_uniform(config.dose, n)
+    coincidence_radius = sample_uniform(config.coincidence_radius, n)
+    n_frames = _n_frames(config, dose)
     weights, weights_max_frequency = read_dose_weights(
         bundle_from_config(Camera, config, n_frames=n_frames)
     )
@@ -306,6 +329,11 @@ class _ParticleRun:
                 prefix="crowd_",
                 min_distance=min_distance,
                 water_air_interface=config.water_air_interface,
+                orientations=(
+                    None
+                    if config.orientation_distribution_path is None
+                    else read_orientations(config.orientation_distribution_path)
+                ),
             )
             specimen = specimen.crowd(crowding, on_cpu=config.crowd_move_to_cpu)
         ice = bundle_from_config(
@@ -317,8 +345,7 @@ class _ParticleRun:
             specimen = replace(specimen, ice=ice)
         else:
             specimen = specimen.solvate(ice, icemaker=icemaker)
-        envelopes = bundle_from_config(Envelopes, self.config, cc=None)
-        if envelopes.dose_envelope and envelopes.dose_envelope_target == "specimen":
+        if _Microscope.from_config(self.config).damages_specimen:
             specimen = specimen.damage()
         return specimen
 
@@ -338,14 +365,18 @@ class _ParticleRun:
         config = self.config
         specimen = self.specimen(device)
         dry = specimen.dry() if config.save_clean_exitwaves else None
-        propagation = asdict(bundle_from_config(Propagation, config, alpha=self.alpha))
-        # Its cc is in Angstrom and the config's in mm; cc is read from the config.
-        envelopes = bundle_from_config(Envelopes, config, cc=None)
-        camera = bundle_from_config(Camera, config)
-        damage_on_lens = (
-            envelopes.dose_envelope
-            and envelopes.dose_envelope_target == "transfer_function"
+        propagation = bundle_from_config(Propagation, config, alpha=self.alpha)
+        # Settled once, from the specimen as dressed: the clean exit waves of
+        # its dry copy are then posed the way the images are, not on the
+        # surface the bare copy alone could use.
+        propagation = replace(
+            propagation,
+            rotate_mode=propagation.rotation(
+                surface=not specimen.dressing(config.objective_aperture)
+            ),
         )
+        beam_propagation = asdict(propagation)
+        microscope = _Microscope.from_config(config)
         n = stop - start
         images, exitwaves, clean = _HostStack(n), _HostStack(n), _HostStack(n)
         with torch.no_grad():
@@ -359,33 +390,19 @@ class _ParticleRun:
                     exposure=exposure,
                     seed=self.seed,
                     objective_aperture=config.objective_aperture,
-                    **propagation,
+                    **beam_propagation,
                 )
                 waves = specimen.scatter(self.poses[i], **beam)
                 if config.save_exitwaves:
                     exitwaves.append(waves.pixels())
                 if dry is not None:
                     clean.append(dry.scatter(self.poses[i], **beam).pixels())
-                waves = waves.apply_ctf(
+                counts = microscope.image(
+                    waves,
                     self.ctf[i],
-                    bfactor=config.bfactor,
-                    convergence_angle=envelopes.convergence_angle,
-                    dose_envelope=exposure if damage_on_lens else None,
-                )
-                image = waves.intensity(
-                    cc=config.cc or None,
-                    energy_spread=envelopes.energy_spread,
-                    deltaV_V=envelopes.deltaV_V,
-                    deltaI_I=envelopes.deltaI_I,
-                    temporal_coherence=envelopes.temporal_coherence,
-                )
-                counts = image.detect(
                     exposure,
-                    detector=camera.detector_model,
-                    noise=camera.noise_model,
                     coincidence_radius=self.coincidence_radius[i],
                     anisomag=None if self.anisomag is None else self.anisomag[i],
-                    detector_pixel_size=camera.detector_pixel_size,
                     seed=self.seed,
                 )
                 images.append(counts.array)
@@ -541,14 +558,7 @@ def _resolve_imaging_parameters(
         voltage = config.voltage
         alpha = config.alpha
 
-    if config.absorption_model == "inelastic_mfp":
-        # The dataset's amplitude contrast is not a measurement of absorption
-        # -- CTF estimation takes it as an input and never fits it -- so under
-        # this model it is dropped rather than allowed to override. Leaving it
-        # in would double-count against the mean-free-path term, which
-        # `Propagation` rejects outright. See
-        # `potential.apply_amplitude_contrast` for the evidence.
-        alpha = 0.0
+    alpha = _absorption_alpha(config, alpha)
 
     return dataset_particles, pixel_size, voltage, alpha
 
@@ -565,9 +575,9 @@ def _sample_poses_and_ctf(
     """
     if dataset_particles is not None:
         # Poses/CTF/translations/anisomag come straight from the dataset --
-        # dose, coincidence radius, and potential scale aren't recorded in
-        # either a CryoSPARC passthrough .cs or a RELION .star, so those three
-        # are still sampled below.
+        # dose and coincidence radius aren't recorded in either a CryoSPARC
+        # passthrough .cs or a RELION .star, so the caller still samples
+        # those two from the config's ranges.
         (
             _,
             _,
@@ -584,25 +594,30 @@ def _sample_poses_and_ctf(
     else:
         n = config.n_particles
 
-        # random_quaternion squeezes the batch axis at n == 1, returning (4,)
-        # rather than (1, 4) -- indexing that per-particle later yields a
-        # length-1 vector and roma rejects it. Same guard as CrowdingSimulator
-        # and TomogramSpecimenGenerator apply to random_rotation_matrix.
-        quats = rotations.random_quaternion(n).reshape(n, 4)
+        if config.orientation_distribution_path is not None:
+            quats = rotations.resample_viewing_directions(
+                read_orientations(config.orientation_distribution_path), n
+            )
+        else:
+            # random_quaternion squeezes the batch axis at n == 1, returning (4,)
+            # rather than (1, 4) -- indexing that per-particle later yields a
+            # length-1 vector and roma rejects it. Same guard as CrowdingSimulator
+            # and TomogramSpecimenGenerator apply to random_rotation_matrix.
+            quats = rotations.random_quaternion(n).reshape(n, 4)
 
-        defocus_angstrom = _uniform_sample(config.defocus, n)
-        astigmatism_magnitude = _uniform_sample(config.astigmatism, n)
-        dfang = _uniform_sample(config.astigmatism_angle, n)
+        defocus_angstrom = sample_uniform(config.defocus, n)
+        astigmatism_magnitude = sample_uniform(config.astigmatism, n)
+        dfang = sample_uniform(config.astigmatism_angle, n)
         dfv = defocus_angstrom - astigmatism_magnitude
-        phaseshift = _uniform_sample(config.phaseshift, n)
-        tiltx = _uniform_sample(config.tiltx, n)
-        tilty = _uniform_sample(config.tilty, n)
-        trefoil1 = _uniform_sample(config.trefoil1, n)
-        trefoil2 = _uniform_sample(config.trefoil2, n)
-        tetrafoil1 = _uniform_sample(config.tetrafoil1, n)
-        tetrafoil2 = _uniform_sample(config.tetrafoil2, n)
-        tetrafoil3 = _uniform_sample(config.tetrafoil3, n)
-        tetrafoil4 = _uniform_sample(config.tetrafoil4, n)
+        phaseshift = sample_uniform(config.phase_shift_rad, n)
+        tiltx = sample_uniform(config.tiltx, n)
+        tilty = sample_uniform(config.tilty, n)
+        trefoil1 = sample_uniform(config.trefoil1, n)
+        trefoil2 = sample_uniform(config.trefoil2, n)
+        tetrafoil1 = sample_uniform(config.tetrafoil1, n)
+        tetrafoil2 = sample_uniform(config.tetrafoil2, n)
+        tetrafoil3 = sample_uniform(config.tetrafoil3, n)
+        tetrafoil4 = sample_uniform(config.tetrafoil4, n)
         ctf_params = {
             "cs": torch.tensor([cs_angstrom] * n),
             "dfu": defocus_angstrom,
@@ -650,7 +665,7 @@ def _build_icemaker(
     config: ParticleStackConfig, pixel_size: float, device: str
 ) -> IceBank | RandomIcemaker | None:
     """The run's icemaker on `device`, where the images are made, or None."""
-    ice_model = None if config.ice_model == "none" else config.ice_model
+    ice_model = _ice_model(config)
     ice_nz = compute_nz(config.n_pixels, config.ice_thickness, pixel_size)
     icemaker = resolve_icemaker(
         ice_model,
@@ -665,6 +680,49 @@ def _build_icemaker(
     return icemaker
 
 
+def _streams(config: ParticleStackConfig, run: _ParticleRun) -> bool:
+    """
+    Whether the run's specimens are built a segment at a time under
+    multislice (`Specimen._slabs`), which sizes its memory differently.
+
+    The config-level reading of `Specimen._slabs`' conditions: a damaged
+    specimen in ice or among neighbours, posed exactly, with one dose for
+    every image (`Specimen._can_pose_fields`; the pipeline always has a
+    seed); an undamaged one in a column deeper than its box; or a bare
+    specimen. An objective aperture under
+    ``inelastic_mfp`` filters the whole volume and keeps it whole.
+    """
+    if config.scattering_model != "multislice" or not Specimen.stream_multislice:
+        return False
+    if config.objective_aperture is not None and (
+        config.absorption_model == "inelastic_mfp"
+    ):
+        return False
+    ice = _ice_model(config) is not None
+    crowd = _crowd_min_distance(config.crowd_min_distance, run.max_diameter) is not None
+    damaged = _Microscope.from_config(config).damages_specimen
+    field = (
+        config.absorption_model == "inelastic_mfp"
+        and config.inelastic_mfp_specimen is not None
+    )
+    if not (ice or crowd or damaged):
+        return not field
+    if not damaged:
+        # The undamaged path streams in a column deeper than the box.
+        nz = compute_nz(config.n_pixels, config.ice_thickness, run.pixel_size)
+        return (
+            not field
+            and config.ews_curvature_sign == "negative"
+            and nz > config.n_pixels
+        )
+    dose = torch.as_tensor(run.exposure.dose).reshape(-1)
+    return (
+        (ice or crowd)
+        and config.rotate_mode in (None, "exact")
+        and bool((dose == dose[0]).all())
+    )
+
+
 def _resolve_batchsize(
     config: ParticleStackConfig, run: _ParticleRun, devices: tuple[str, ...], n: int
 ) -> int:
@@ -676,12 +734,9 @@ def _resolve_batchsize(
     if config.batchsize != "auto":
         return int(config.batchsize)
     nz = compute_nz(config.n_pixels, config.ice_thickness, run.pixel_size)
-    pad_nxy = (
-        config.n_pixels + (config.n_pixels // 2) * 2
-        if config.pad_fft
-        else config.n_pixels
-    )
-    ice = config.ice_model not in (None, "none")
+    pad_nxy = padded_nxy(config.n_pixels, config.pad_fft)
+    ice = _ice_model(config) is not None
+    streamed = _streams(config, run)
     sizing_device = min(devices, key=available_memory_bytes)
     batchsize = recommend_batchsize(
         config.n_pixels,
@@ -691,10 +746,20 @@ def _resolve_batchsize(
         n_particles=n,
         oversample=config.oversample,
         ice=ice,
+        rotate_mode=config.rotate_mode,
+        streamed=streamed,
     )
     peak_gib = (
         estimate_peak_bytes(
-            batchsize, config.n_pixels, nz, pad_nxy, config.oversample, ice
+            batchsize,
+            config.n_pixels,
+            nz,
+            pad_nxy,
+            config.oversample,
+            ice,
+            config.rotate_mode,
+            sizing_device,
+            streamed,
         )
         / 1024**3
     )

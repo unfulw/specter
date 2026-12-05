@@ -20,12 +20,14 @@ image formation, and which of them a class accepts says what it models:
 - `Camera`: the detector chain, likewise forward-only.
 - `TiltGeometry`: the tilt axis and edge tapers a tilt series is imaged
   with, shared by `imaging.TiltSeries` and `TomogramReconstructor`.
+- `Deformation`: how the specimen bends under the beam over a tilt series,
+  forward-only.
 - `Ice`: the amorphous ice a specimen is embedded in, forward-only.
 - `Crowding` and `Packing`: how duplicates of a particle template are
   placed around it, and which collision test decides where they fit.
 
-Per-image data (poses, CTF parameters, dose, coincidence radius, potential
-scale) stays as direct tensor arguments, and the two scalars that define
+Per-image data (poses, CTF parameters, dose, coincidence radius) stays as
+direct tensor arguments, and the two scalars that define
 the sampling of the experiment, ``pixel_size`` and ``voltage``, are direct
 arguments too, since every stage consumes them.
 
@@ -40,13 +42,18 @@ import dataclasses
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
+import torch
+
+from specter._defaults import CC_MM, DELTA_I_I, DELTA_V_V, ENERGY_SPREAD_EV
 from specter.options import (
     AbsorptionModel,
+    DeformationModel,
     DetectorModel,
     DoseEnvelopeTarget,
     EwaldSphereSign,
     IceModel,
     NoiseModel,
+    PhasePlate,
     PoseMode,
     ScatteringFactors,
     ScatteringModel,
@@ -60,8 +67,10 @@ __all__ = [
     "AberrationBackend",
     "Camera",
     "Crowding",
+    "Deformation",
     "Envelopes",
     "Ice",
+    "LaserPhasePlate",
     "Optics",
     "Packing",
     "Propagation",
@@ -70,10 +79,18 @@ __all__ = [
 ]
 
 
-#: Chromatic aberration coefficient of the Titan Krios objective lens, 2.7 mm,
-#: in Angstrom: the forward simulators' default (`Envelopes.cc`), so a
-#: simulated image carries the temporal-coherence loss every real one does.
-DEFAULT_CC_ANGSTROM = 2.7e7
+#: Largest displacement gradient a `Deformation` may give the specimen: the
+#: film's slope plus the bending strain at the specimen's faces. Its
+#: thin-plate kinematics are linear in the gradient, which leaves an error of
+#: order its square (4% at this bound); measured domes over thin ice stay
+#: below 0.07.
+MAX_DEFORMATION_GRADIENT = 0.2
+
+
+#: The scattering models whose exit wave is one sample of the volume's
+#: transform, and so can be computed on the posed surface without rotating
+#: the volume (``rotate_mode="surface"``).
+SURFACE_MODELS: tuple[str, ...] = ("projection", "firstborn", "rytov", "ctf")
 
 
 @dataclass(frozen=True)
@@ -158,16 +175,38 @@ class Propagation:
         and for a micrograph of level, uniform ice, on for a tilt series
         (whose two edges cross a tilted slab at different depths) and for a
         micrograph whose ice profile varies across the field.
-    rotate_mode : PoseMode
-        How a pose is applied: ``"real"`` or ``"fourier"`` rotate the volume
-        into the beam frame with trilinear interpolation, in real or Fourier
-        space; ``"surface"`` leaves the volume unrotated and samples its
+    slice_thickness : float or None
+        Multislice slice thickness in Angstrom, rounded to a whole number of
+        voxels: each group of that many voxel slices is projected (summed)
+        into one slice, transmitted once and propagated over the group's
+        depth, as MULTEM and Parakeet build their slices. None (the default)
+        is one voxel per slice. Measured against one voxel on noise-free
+        particle images (8b0x at 0.731 A in 1250 A of ice; the shipped
+        256 px particle at 1 A), the image moves by about 0.2-0.35% of its
+        standard deviation per Angstrom of slice, its power spectrum by under
+        0.2% at every frequency to 0.9 Nyquist, and the 3.7 A ice ring by
+        under 0.05%; 2.2 A slices run the thick-ice multislice 1.7x faster.
+        Multislice only.
+    rotate_mode : PoseMode or None
+        How a pose is applied: ``"exact"`` rotates the volume into the beam
+        frame without interpolation, evaluating its transform at the rotated
+        frequencies with a NUFFT
+        (:func:`~specter.rotations.rotate_volume_exact`; periodic, so it
+        warns when more than 1% of the template could wrap across a face);
+        ``"real"`` or ``"fourier"`` rotate it with trilinear
+        interpolation, in real or Fourier space, which near Nyquist keeps
+        about half the amplitude (``"real"``) or 0.8 of it in every band
+        (``"fourier"``); ``"surface"`` leaves the volume unrotated and samples its
         transform on the posed Ewald surface
         (`specter.scattering.surface_slice_sum`), with no interpolation. The
         last is available for the single-scatter models (``"projection"``,
         ``"firstborn"``, ``"rytov"``, ``"ctf"``) and, in `Specimen.scatter`,
         only for an undressed template: crowding, ice, damage and per-image
-        atom rendering all need the rotated volume. Default ``"real"``.
+        atom rendering all need the rotated volume. None (the default)
+        pairs the mode with `scattering_model` (:meth:`rotation`):
+        ``"surface"`` for the single-scatter models and ``"exact"`` for
+        multislice and kinematic, falling back where the pairing cannot
+        apply.
     """
 
     scattering_model: ScatteringModel = "multislice"
@@ -179,7 +218,8 @@ class Propagation:
     klim: float | None = None
     oversample: int = 2
     pad_fft: bool | None = None
-    rotate_mode: PoseMode = "real"
+    rotate_mode: PoseMode | None = None
+    slice_thickness: float | None = None
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.alpha <= 1.0:
@@ -215,8 +255,18 @@ class Propagation:
             )
         if not isinstance(self.oversample, int) or self.oversample < 1:
             raise ValueError(f"oversample={self.oversample!r} must be an integer >= 1")
+        if self.slice_thickness is not None:
+            if not self.slice_thickness > 0.0:
+                raise ValueError(
+                    f"slice_thickness={self.slice_thickness} must be positive"
+                )
+            if self.scattering_model != "multislice":
+                raise ValueError(
+                    "slice_thickness applies to scattering_model='multislice' "
+                    f"only, not {self.scattering_model!r}"
+                )
         if self.rotate_mode == "surface":
-            if self.scattering_model not in ("projection", "firstborn", "rytov", "ctf"):
+            if self.scattering_model not in SURFACE_MODELS:
                 raise ValueError(
                     f"rotate_mode='surface' with scattering_model="
                     f"{self.scattering_model!r}: only the single-scatter models "
@@ -233,6 +283,47 @@ class Propagation:
     def pads(self, default: bool) -> bool:
         """`pad_fft`, or the imaging path's `default` when it is None."""
         return default if self.pad_fft is None else self.pad_fft
+
+    def slice_voxels(self, voxel_size: float) -> int:
+        """Voxel slices per multislice slice: `slice_thickness` in voxels, at least 1."""
+        if self.slice_thickness is None:
+            return 1
+        return max(1, round(self.slice_thickness / voxel_size))
+
+    def rotation(self, *, surface: bool = True) -> PoseMode:
+        """
+        `rotate_mode`, or the mode paired with `scattering_model` when it is None.
+
+        The pairing applies each pose without interpolation: the
+        single-scatter models (projection, first Born, Rytov, CTF) are one
+        sample of the volume's transform, so they sample it on the posed
+        surface (``"surface"``), and multislice and kinematic, which need the
+        posed volume, rotate it through its transform (``"exact"``). Where the
+        surface cannot apply, because the posed volume must be formed, the
+        mode is ``"exact"``. Both carry gradients to the rotation and the
+        shift, so a reconstruction that refines poses keeps the pairing.
+
+        Parameters
+        ----------
+        surface : bool
+            Whether the caller can sample the surface: False when the posed
+            volume must be formed (a dressed specimen, or one materialised).
+            ``absorption_model="inelastic_mfp"`` also forms it.
+
+        Returns
+        -------
+        PoseMode
+            `rotate_mode` itself whenever it is set.
+        """
+        if self.rotate_mode is not None:
+            return self.rotate_mode
+        if (
+            surface
+            and self.scattering_model in SURFACE_MODELS
+            and self.absorption_model == "alpha"
+        ):
+            return "surface"
+        return "exact"
 
 
 @dataclass(frozen=True)
@@ -255,6 +346,18 @@ class Optics:
         Laser-phase-plate settings in :class:`specter.ctf.CTFParameters`
         native units. Requires ``aberration_backend="torch_ctf"``. Default
         None, no phase plate.
+    phase_plate : {"ideal", "volta", "laser"}, optional
+        How each image's phase shift reaches each frequency. ``"ideal"``
+        shifts every frequency but DC by the full amount. ``"volta"`` shifts
+        frequency k by ``phaseshift * (1 - exp(-k^2 / (2 r^2)))``, so
+        frequencies below the cut-on r travel with the unscattered beam, as
+        they do through the finite charged spot of a real Volta plate (either
+        backend). ``"laser"`` is the laser phase plate of ``lpp_params``,
+        which it requires. Default None: ``"laser"`` when ``lpp_params`` is
+        set, ``"ideal"`` otherwise.
+    phase_plate_cuton : float, optional
+        The Volta cut-on r in 1/Å, ``phase_plate="volta"`` only. None takes
+        0.005, the default of Parakeet 0.4.7.
     objective_aperture : float, optional
         Objective aperture semi-angle in milliradians (a 70 um aperture on a
         Krios is ~12 mrad). Electrons scattered elastically beyond it leave
@@ -271,8 +374,13 @@ class Optics:
     aberration_backend: AberrationBackend = "legacy"
     lpp_params: dict[str, float] | None = None
     objective_aperture: float | None = None
+    phase_plate: PhasePlate | None = None
+    phase_plate_cuton: float | None = None
 
     def __post_init__(self) -> None:
+        from .aberrations import resolve_phase_plate
+
+        resolve_phase_plate(self.phase_plate, self.phase_plate_cuton, self.lpp_params)
         if self.objective_aperture is not None and self.objective_aperture <= 0.0:
             raise ValueError(
                 f"objective_aperture={self.objective_aperture} must be positive "
@@ -283,6 +391,74 @@ class Optics:
                 "lpp_params requires aberration_backend='torch_ctf' -- "
                 "aberrations.Aberration has no laser-phase-plate model."
             )
+
+
+@dataclass(frozen=True)
+class LaserPhasePlate:
+    """
+    The laser phase plate's geometry, typed, as the ``lpp_params`` dict of
+    :class:`specter.ctf.CTFParameters` and ``torch_ctf.calc_LPP_ctf_2D``.
+
+    A config spells each field ``lpp_<name>`` (``lpp_NA``,
+    ``lpp_peak_phase_deg``, ...); :func:`bundle_from_config` with
+    ``prefix="lpp_"`` reads them. Every field but `dual_laser` is unset by
+    default, and either all are set or none is.
+
+    Parameters
+    ----------
+    NA : float, optional
+        Numerical aperture of the laser focus.
+    laser_wavelength_angstrom, focal_length_angstrom : float, optional
+        Laser wavelength and objective focal length, in Angstrom.
+    laser_xy_angle_deg, laser_xz_angle_deg : float, optional
+        In-plane and out-of-plane angles of the laser axis, in degrees.
+    laser_long_offset_angstrom, laser_trans_offset_angstrom : float, optional
+        Offsets of the laser focus along and across its axis, in Angstrom.
+    laser_polarization_angle_deg : float, optional
+        Polarization angle, in degrees.
+    peak_phase_deg : float, optional
+        Peak phase of the standing wave, in degrees; must be nonzero.
+    dual_laser : bool
+        Two crossed lasers. Default False.
+    """
+
+    NA: float | None = None
+    laser_wavelength_angstrom: float | None = None
+    focal_length_angstrom: float | None = None
+    laser_xy_angle_deg: float | None = None
+    laser_xz_angle_deg: float | None = None
+    laser_long_offset_angstrom: float | None = None
+    laser_trans_offset_angstrom: float | None = None
+    laser_polarization_angle_deg: float | None = None
+    peak_phase_deg: float | None = None
+    dual_laser: bool = False
+
+    def lpp_params(self) -> dict[str, float] | None:
+        """
+        The ``lpp_params`` dict, or None when no laser setting is given.
+
+        Raises
+        ------
+        ValueError
+            When only some of the settings are given.
+        """
+        values = {
+            f.name: getattr(self, f.name)
+            for f in dataclasses.fields(self)
+            if f.name != "dual_laser"
+        }
+        missing = sorted(k for k, v in values.items() if v is None)
+        if len(missing) == len(values):
+            return None
+        if missing:
+            raise ValueError(
+                "the laser phase plate needs every lpp_* setting; missing "
+                + ", ".join(f"lpp_{k}" for k in missing)
+            )
+        params: dict[str, float] = {k: float(v) for k, v in values.items()}
+        if self.dual_laser:
+            params["dual_laser"] = True
+        return params
 
 
 @dataclass(frozen=True)
@@ -301,10 +477,9 @@ class Envelopes:
         Beam convergence semi-angle in mrad, for the spatial-coherence (Cs)
         envelope. Default None, envelope off.
     cc : float, optional
-        Chromatic aberration coefficient in Angstrom, for the temporal
-        coherence loss from the beam's energy spread. Default
-        :data:`DEFAULT_CC_ANGSTROM` (2.7 mm, Titan Krios),
-        on, since every real image carries it: with it off, a 300 kV image at
+        Chromatic aberration coefficient in mm, for the temporal coherence
+        loss from the beam's energy spread, in the unit
+        `ExitWave.intensity` takes. Default 2.7 (Titan Krios), on, since every real image carries it: with it off, a 300 kV image at
         1 A/px has 15% too much power in the shell nearest Nyquist (8.7x at
         120 kV). An energy filter does not remove it, since the source's
         0.3-0.7 eV spread passes any slit. None or 0 disables it. The inverse
@@ -345,10 +520,10 @@ class Envelopes:
     """
 
     convergence_angle: float | None = None
-    cc: float | None = DEFAULT_CC_ANGSTROM
-    energy_spread: float = 0.7
-    deltaV_V: float = 0.06e-6
-    deltaI_I: float = 0.01e-6
+    cc: float | None = CC_MM
+    energy_spread: float = ENERGY_SPREAD_EV
+    deltaV_V: float = DELTA_V_V
+    deltaI_I: float = DELTA_I_I
     dose_envelope: bool = False
     dose_envelope_target: DoseEnvelopeTarget = "transfer_function"
     temporal_coherence: TemporalCoherence = "integrated"
@@ -460,6 +635,115 @@ class TiltGeometry:
 
 
 @dataclass(frozen=True)
+class Deformation:
+    """
+    The specimen's beam-induced bending over a tilt series.
+
+    Irradiation releases the stress a vitrified film is frozen with, and the
+    film relieves it by bending out of its plane: a burst of motion in the
+    first few e-/A^2, after which the shape holds [1]_ [2]_. The bend is a
+    deflection ``w(x, y)`` of the specimen's midplane, and every point of the
+    specimen moves with it as in a thin plate, ``u = (-z dw/dx, -z dw/dy, w)``
+    with ``z`` the height above the midplane: the film's top and bottom
+    faces slide in opposite directions where it slopes, and a particle on it
+    turns with the local slope. The field is attached to the specimen, so
+    every tilt sees the same bend from its own angle, grown to the exposure
+    that tilt was recorded at.
+
+    Parameters
+    ----------
+    model : DeformationModel, optional
+        ``"dome"``: a film over a circular support hole, clamped at the rim,
+        ``w = height * (1 - r^2 / hole_radius^2)^2`` inside the hole and zero
+        over the support. ``"random"``: a smooth random deflection with no
+        support geometry, for a whole cell or a lamella, drawn per series
+        from a Gaussian process with a squared-exponential covariance of
+        standard deviation `height` and length `correlation_length`.
+        Default None (or ``"none"``): a rigid specimen.
+    height : float, optional
+        The deflection's scale once the burst is over, in Angstrom: the
+        dome's central deflection, positive towards the volume's last z
+        slice, or the random deflection's root-mean-square value. Required
+        with a model. Measured central deflections are 150-250 A over holey
+        carbon [1]_ and below 1 A on gold foil with holes no wider than 11
+        ice thicknesses [2]_.
+    hole_radius : float
+        Radius of the support hole in Angstrom (``"dome"``). Default 6000.0,
+        a 1.2 um hole.
+    hole_offset : tuple of float
+        Centre of the hole relative to the volume's centre, ``(x, y)`` in
+        Angstrom (``"dome"``). A tilt series images a patch of a hole, so
+        this decides whether the patch sees the dome's crown, its flank or
+        its rim. Default (0.0, 0.0).
+    correlation_length : float
+        Length over which the random deflection decorrelates, in Angstrom
+        (``"random"``). Default 10000.0, the middle of the 0.33-2.9 um
+        correlation lengths Zivanov et al. fitted to beam-induced motion
+        across three datasets [3]_.
+    burst_dose : float
+        Exposure in e-/A^2 over which the burst completes: the deflection is
+        ``height * (1 - exp(-D / burst_dose))`` at an accumulated exposure
+        ``D``. Default 2.0, from the burst Naydenova et al. see in the first
+        ~4 e-/A^2 [2]_.
+
+    References
+    ----------
+    .. [1] Brilot, A. F., Chen, J. Z., Cheng, A., Pan, J., Harrison, S. C.,
+       Potter, C. S., Carragher, B., Henderson, R., & Grigorieff, N. (2012).
+       Beam-induced motion of vitrified specimen on holey carbon film.
+       *Journal of Structural Biology*, 177(3), 630–637.
+       https://doi.org/10.1016/j.jsb.2012.02.003
+    .. [2] Naydenova, K., Jia, P., & Russo, C. J. (2020). Cryo-EM with sub–1 Å
+       specimen movement. *Science*, 370(6513), 223–226.
+       https://doi.org/10.1126/science.abb7927
+    .. [3] Zivanov, J., Nakane, T., & Scheres, S. H. W. (2019). A Bayesian
+       approach to beam-induced motion correction in cryo-EM single-particle
+       analysis. *IUCrJ*, 6(1), 5–17.
+       https://doi.org/10.1107/S205225251801463X
+    """
+
+    model: DeformationModel | None = None
+    height: float | None = None
+    hole_radius: float = 6000.0
+    hole_offset: tuple[float, float] = (0.0, 0.0)
+    correlation_length: float = 10000.0
+    burst_dose: float = 2.0
+
+    def __post_init__(self) -> None:
+        if self.model == "none":
+            object.__setattr__(self, "model", None)
+        if self.model not in (None, "dome", "random"):
+            raise ValueError(f"model={self.model!r} must be 'dome', 'random' or None")
+        if self.model is not None and self.height is None:
+            raise ValueError(
+                "a deformation model needs its height: the deflection's scale "
+                "in Angstrom, which ranges from below 1 A to 250 A by support"
+            )
+        if self.hole_radius <= 0:
+            raise ValueError(f"hole_radius={self.hole_radius} must be positive")
+        if self.correlation_length <= 0:
+            raise ValueError(
+                f"correlation_length={self.correlation_length} must be positive"
+            )
+        if self.burst_dose <= 0:
+            raise ValueError(f"burst_dose={self.burst_dose} must be positive")
+        object.__setattr__(
+            self, "hole_offset", tuple(float(v) for v in self.hole_offset)
+        )
+        if self.model == "dome" and self.height is not None:
+            # The steepest slope, at r = hole_radius / sqrt(3). The bending
+            # strain adds to it with the specimen's depth, which TiltSeries
+            # checks once it knows the depth.
+            slope = 8.0 * abs(self.height) / (3.0 * 3.0**0.5 * self.hole_radius)
+            if slope > MAX_DEFORMATION_GRADIENT:
+                raise ValueError(
+                    f"height={self.height} A over hole_radius={self.hole_radius} "
+                    f"A slopes by up to {slope:.3f}, a displacement gradient the "
+                    f"thin-plate kinematics hold to {MAX_DEFORMATION_GRADIENT}"
+                )
+
+
+@dataclass(frozen=True)
 class Ice:
     """
     The amorphous-ice model a specimen is embedded in.
@@ -555,6 +839,12 @@ class Crowding:
     sigma_frac, peak_amplitude, baseline : float
         The shape of that bias, see
         :func:`specter.crowding.filter_by_z_density`.
+    orientations : torch.Tensor, optional
+        Source poses, unit quaternions of shape (m, 4) in roma's ``xyzw``
+        convention, such as :func:`specter.io.read_orientations` returns.
+        Each duplicate takes one's viewing direction and a random in-plane
+        angle, see :func:`specter.rotations.resample_viewing_directions`.
+        Default None: uniform orientations.
     """
 
     min_distance: float | None = None
@@ -568,6 +858,7 @@ class Crowding:
     sigma_frac: float = 0.05
     peak_amplitude: float = 1.0
     baseline: float = 0.1
+    orientations: torch.Tensor | None = dataclasses.field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.min_distance is not None and self.min_distance <= 0:

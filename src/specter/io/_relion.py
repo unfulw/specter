@@ -8,7 +8,6 @@ from __future__ import annotations
 import os
 from typing import Literal
 
-import mrcfile
 import numpy as np
 import pandas as pd
 import roma
@@ -16,7 +15,13 @@ import starfile
 import torch
 from rich.console import Console
 
-from ._common import _select_particles, _uniform_scalar
+from ._mrc import write_mrc
+from ._common import (
+    ParticleParameters,
+    _extract,
+    _LoadedParameters,
+    _uniform_scalar,
+)
 
 _console = Console()
 
@@ -55,17 +60,7 @@ def _merge_optics(particles: pd.DataFrame, optics: pd.DataFrame) -> pd.DataFrame
 def _load_starfile_parameters(
     starfile_path: str,
     rotation_representation: Literal["quaternion", "rotvec"],
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    dict[str, torch.Tensor],
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor | None,
-]:
+) -> _LoadedParameters:
     """Load and derive all per-particle imaging parameters from a RELION STAR file, unfiltered.
 
     Returns
@@ -168,7 +163,7 @@ def _load_starfile_parameters(
         else None
     )
 
-    return (
+    return _LoadedParameters(
         voltage_kv,
         pixel_size,
         alpha,
@@ -186,7 +181,7 @@ def extract_parameters_from_starfile(
     halfset: Literal["A", "B", "all"] = "all",
     rotation_representation: Literal["quaternion", "rotvec"] = "quaternion",
     n_particles: int | None = None,
-) -> tuple:
+) -> ParticleParameters:
     """
     Extract poses and CTF parameters from a RELION-format STAR file.
 
@@ -235,59 +230,12 @@ def extract_parameters_from_starfile(
         values (1 or 2) -- 1 corresponds to halfset 'A', 2 to halfset 'B'.
         Only returned when ``halfset == "all"``; ``None`` otherwise.
     """
-    (
-        voltage_kv,
-        pixel_size,
-        alpha,
-        rotations,
-        translations_angstrom,
-        ctf_params,
-        scale,
-        anisomag,
-        split,
-    ) = _load_starfile_parameters(starfile_path, rotation_representation)
-
-    n_total = len(rotations)
-
-    if halfset == "all":
-        mask = torch.ones(n_total, dtype=torch.bool)
-        indices = torch.arange(n_total)
-        halfset_labels: torch.Tensor | None = split
-    else:
-        if split is None:
-            raise ValueError(
-                "STAR file has no 'rlnRandomSubset' column; cannot filter by halfset."
-            )
-        mask = split == {"A": 1, "B": 2}[halfset]
-        indices = torch.squeeze(torch.nonzero(mask))
-        halfset_labels = None
-
-    indices, rotations, translations_angstrom, ctf_params, scale, anisomag = (
-        _select_particles(
-            mask,
-            indices,
-            rotations,
-            translations_angstrom,
-            ctf_params,
-            scale,
-            anisomag,
-            n_particles,
-        )
-    )
-    if halfset_labels is not None and n_particles is not None:
-        halfset_labels = halfset_labels[:n_particles]
-
-    return (
-        voltage_kv,
-        pixel_size,
-        alpha,
-        rotations,
-        translations_angstrom,
-        ctf_params,
-        scale,
-        anisomag,
-        indices,
-        halfset_labels,
+    return _extract(
+        _load_starfile_parameters(starfile_path, rotation_representation),
+        halfset,
+        (1, 2),
+        n_particles,
+        ("STAR file has no 'rlnRandomSubset' column; cannot filter by halfset."),
     )
 
 
@@ -402,7 +350,7 @@ def create_particle_starfile(
     voltage: float | None = None,
     dx: float | None = None,
     filename: str = "particles",
-    ctf_params: torch.Tensor | dict[str, torch.Tensor] | None = None,
+    ctf_params: dict[str, torch.Tensor] | None = None,
     dose_per_angstrom: torch.Tensor | float | None = None,
     coincidence_radius: torch.Tensor | float | None = None,
     bfactor: torch.Tensor | float | None = None,
@@ -429,11 +377,11 @@ def create_particle_starfile(
         Pixel size in Å. Required.
     filename : str, optional
         Name of the output starfile and mrcfile (without extension). Default is "particles".
-    ctf_params : torch.Tensor or dict[str, torch.Tensor], optional
-        CTF parameters for each particle. Either a tensor of shape (N, K)
-        with columns [Cs (Å), dfu (Å), dfv (Å), dfang (rad), ..., phaseshift
-        (rad)], or a dict keyed by parameter name (e.g.
-        :attr:`specter.imaging.CTF.params`).
+    ctf_params : dict[str, torch.Tensor], optional
+        CTF parameters for each particle, keyed by name as
+        :attr:`specter.imaging.CTF.params` is: ``cs``, ``dfu``, ``dfv`` (Å),
+        ``dfang`` (degrees) and ``phaseshift`` (radians). Missing keys are
+        written as zero, and a missing ``dfv`` as ``dfu``.
     dose_per_angstrom : torch.Tensor or float, optional
         Total electron dose (fluence) per particle image in e⁻/Å². Saved as
         ``specterDosePerAngstrom``.
@@ -451,6 +399,12 @@ def create_particle_starfile(
     ``ctf.params``, ``exposure.dose``), so the STAR file cannot drift from
     what was simulated.
     """
+
+    if ctf_params is not None and not isinstance(ctf_params, dict):
+        raise TypeError(
+            "ctf_params must be a dict keyed by parameter name "
+            f"(e.g. CTF.params), not {type(ctf_params).__name__}"
+        )
 
     # Before the .mrcs is written, so a mismatch cannot leave a stack on
     # disk that no STAR file describes.
@@ -477,10 +431,7 @@ def create_particle_starfile(
 
     # create projections mrcs file
     mrcs_path = os.path.join(output_dir, filename + ".mrcs")
-    with mrcfile.new(mrcs_path, overwrite=True) as mrc:
-        mrc.set_data(particles.numpy().astype(np.float32))
-        if dx is not None:
-            mrc.voxel_size = dx
+    write_mrc(mrcs_path, particles, dx)
 
     _console.print(f"  [green]✓[/green] {mrcs_path}")
 
@@ -505,21 +456,14 @@ def create_particle_starfile(
         torch.zeros(n, 2) if translations is None else torch.as_tensor(translations)
     )
 
-    # support both dict and 2-D tensor for ctf_params (None means "all zeros")
-    if ctf_params is None or isinstance(ctf_params, dict):
-        zeros = torch.zeros(n)
-        ctf_params = ctf_params or {}
-        cs_angstrom = ctf_params.get("cs", zeros)
-        dfu = ctf_params.get("dfu", zeros)
-        dfv = ctf_params.get("dfv", dfu)
-        dfang = ctf_params.get("dfang", zeros)
-        pshift = ctf_params.get("phaseshift", zeros)
-    else:
-        cs_angstrom = ctf_params[:, 0]
-        dfu = ctf_params[:, 1]
-        dfv = ctf_params[:, 2]
-        dfang = ctf_params[:, 3]
-        pshift = ctf_params[:, 5]
+    # None means "all zeros"
+    zeros = torch.zeros(n)
+    ctf_params = ctf_params or {}
+    cs_angstrom = ctf_params.get("cs", zeros)
+    dfu = ctf_params.get("dfu", zeros)
+    dfv = ctf_params.get("dfv", dfu)
+    dfang = ctf_params.get("dfang", zeros)
+    pshift = ctf_params.get("phaseshift", zeros)
 
     # Broadcast to length n rather than written through as-is. A 0-dim tensor
     # reaches `starfile` as an object and is written as its repr --
@@ -541,7 +485,8 @@ def create_particle_starfile(
         "rlnDefocusU": dfu,
         "rlnDefocusV": dfv,
         "rlnDefocusAngle": dfang,
-        "rlnPhaseShift": pshift,
+        # RELION reads the phase shift in degrees; specter carries radians.
+        "rlnPhaseShift": torch.as_tensor(pshift) * 180 / torch.pi,
         "rlnOriginXAngst": translations[:, 0],
         "rlnOriginYAngst": translations[:, 1],
     }
@@ -637,6 +582,15 @@ def create_micrograph_starfile(
         "rlnDefocusV": dfv,
         "rlnDefocusAngle": dfang,
     }
+    if "phaseshift" in ctf_params:
+        # RELION's column is in degrees, as csparc2star writes CryoSPARC's
+        # ctf/phase_shift_rad; specter holds radians.
+        d["rlnPhaseShift"] = _scalar_col(
+            torch.rad2deg(
+                torch.as_tensor(ctf_params["phaseshift"], dtype=torch.float64)
+            ),
+            n,
+        )
 
     if dose_per_angstrom is not None:
         d["specterDosePerAngstrom"] = _scalar_col(dose_per_angstrom, n)
@@ -653,3 +607,43 @@ def create_micrograph_starfile(
     starfile.write(df, star_path, overwrite=True)
     _console.print(f"  [green]✓[/green] {star_path}")
     return star_path
+
+
+def read_micrograph_starfile(starfile_path: str) -> dict[str, torch.Tensor]:
+    """
+    Read the CTF terms of a micrograph or tilt-series STAR file.
+
+    The inverse of :func:`create_micrograph_starfile` for the transfer
+    function, in the ``ctf_params`` convention: ``cs``, ``dfu`` and ``dfv`` in
+    Å, ``dfang`` in degrees and ``phaseshift`` in radians, converted from
+    RELION's ``rlnPhaseShift`` in degrees. ``phaseshift`` is present only
+    when the file has that column.
+
+    Parameters
+    ----------
+    starfile_path : str
+        A STAR file with one row per micrograph or tilt.
+
+    Returns
+    -------
+    dict of str to torch.Tensor
+        One value per row for each term.
+    """
+    df = starfile.read(starfile_path)
+    if isinstance(df, dict):
+        df = next(iter(df.values()))
+
+    def col(name: str) -> torch.Tensor:
+        return torch.as_tensor(df[name].to_numpy(), dtype=torch.float32)
+
+    params = {
+        "cs": col("rlnSphericalAberration") * 1e7,
+        "dfu": col("rlnDefocusU"),
+        "dfv": col("rlnDefocusV") if "rlnDefocusV" in df else col("rlnDefocusU"),
+        "dfang": col("rlnDefocusAngle")
+        if "rlnDefocusAngle" in df
+        else torch.zeros(len(df)),
+    }
+    if "rlnPhaseShift" in df:
+        params["phaseshift"] = torch.deg2rad(col("rlnPhaseShift"))
+    return params

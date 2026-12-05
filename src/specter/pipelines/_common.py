@@ -1,25 +1,165 @@
 """Shared helpers for `specter.pipelines` modules: output-directory and job
-resolution, the host-side image stack, scalar-or-range
-sampling, and exit-wave output."""
+resolution, the host-side image stack, the microscope after the specimen,
+and exit-wave output."""
 
 from __future__ import annotations
 
 import os
 import time
 from contextlib import contextmanager
-from typing import Any, Iterator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Iterator
 
 import torch
 
 import specter
+from specter.arrays import center_crop
 from specter.progress import console, format_elapsed
 from specter.config import (
-    ScalarOrRange,
     default_output_dir,
     ensure_project_root,
     find_specter_project_root,
-    parse_scalar_or_range,
 )
+from specter.options import IceModel
+from specter.settings import (
+    Camera,
+    Envelopes,
+    LaserPhasePlate,
+    Optics,
+    bundle_from_config,
+)
+
+if TYPE_CHECKING:
+    from specter.imaging import CTF, ExitWave, Exposure, Image
+
+
+@dataclass(frozen=True)
+class _Microscope:
+    """
+    The instrument after the specimen, as a simulate pipeline's config sets it:
+    the lens (`apply_ctf`), its focal spread (`intensity`) and the camera
+    (`detect`), run in that order on each exit wave.
+
+    Attributes
+    ----------
+    envelopes : Envelopes
+        The coherence and dose-envelope settings, Cc among them.
+    camera : Camera
+        The detector, its noise and pixel size.
+    bfactor : float or None
+        The envelope's B-factor, in A^2.
+    optics : Optics
+        The transfer-function engine and the phase plate: ideal, Volta (with
+        its cut-on) or laser (with its settings), checked on construction.
+    """
+
+    envelopes: Envelopes
+    camera: Camera
+    bfactor: float | None
+    optics: Optics = Optics()
+
+    @classmethod
+    def from_config(cls, config: Any, **camera: Any) -> _Microscope:
+        """
+        Read the lens and camera from `config`.
+
+        Parameters
+        ----------
+        config : Any
+            A particle, micrograph or tilt-series config.
+        **camera
+            `Camera` fields the config spells differently (``n_frames``).
+        """
+        optics = Optics(
+            aberration_backend=getattr(config, "aberration_backend", "legacy"),
+            lpp_params=bundle_from_config(
+                LaserPhasePlate, config, prefix="lpp_"
+            ).lpp_params(),
+            phase_plate=getattr(config, "phase_plate", "ideal"),
+            phase_plate_cuton=getattr(config, "phase_plate_cuton", None),
+        )
+        return cls(
+            envelopes=bundle_from_config(Envelopes, config),
+            camera=bundle_from_config(Camera, config, **camera),
+            bfactor=config.bfactor,
+            optics=optics,
+        )
+
+    @property
+    def damage_on_lens(self) -> bool:
+        """Whether dose damage is an envelope on the transfer function."""
+        return bool(
+            self.envelopes.dose_envelope
+            and self.envelopes.dose_envelope_target == "transfer_function"
+        )
+
+    @property
+    def damages_specimen(self) -> bool:
+        """Whether dose damage is applied to the specimen's potential instead."""
+        return bool(
+            self.envelopes.dose_envelope
+            and self.envelopes.dose_envelope_target == "specimen"
+        )
+
+    def image(
+        self,
+        waves: ExitWave,
+        ctf: CTF,
+        exposure: Exposure,
+        *,
+        coincidence_radius: torch.Tensor | float,
+        seed: int | None,
+        anisomag: torch.Tensor | None = None,
+    ) -> Image:
+        """
+        Detected counts of `waves` under `ctf` and `exposure`.
+
+        Parameters
+        ----------
+        waves : ExitWave
+            The exit waves, one per image.
+        ctf, exposure : CTF, Exposure
+            Each image's, matched to `waves` by position.
+        coincidence_radius : torch.Tensor or float
+            Per image, or one for all.
+        seed : int or None
+            The run's seed; each image's noise comes from it and the image's id.
+        anisomag : torch.Tensor, optional
+            Per-image anisotropic magnification matrices.
+
+        Returns
+        -------
+        Image
+        """
+        envelopes, camera, optics = self.envelopes, self.camera, self.optics
+        return (
+            waves.apply_ctf(
+                ctf,
+                bfactor=self.bfactor,
+                convergence_angle=envelopes.convergence_angle,
+                dose_envelope=exposure if self.damage_on_lens else None,
+                backend=optics.aberration_backend,
+                lpp_params=optics.lpp_params,
+                phase_plate=optics.phase_plate,
+                phase_plate_cuton=optics.phase_plate_cuton,
+            )
+            .intensity(
+                cc=envelopes.cc or None,
+                energy_spread=envelopes.energy_spread,
+                deltaV_V=envelopes.deltaV_V,
+                deltaI_I=envelopes.deltaI_I,
+                temporal_coherence=envelopes.temporal_coherence,
+            )
+            .detect(
+                exposure,
+                detector=camera.detector_model,
+                noise=camera.noise_model,
+                coincidence_radius=coincidence_radius,
+                anisomag=anisomag,
+                detector_pixel_size=camera.detector_pixel_size,
+                seed=seed,
+            )
+        )
 
 
 def is_tracked(config: Any) -> bool:
@@ -67,8 +207,8 @@ def resolve_output_dir(
     create : bool, optional
         Whether a missing project marker may be created (prompting at a
         terminal). Default ``False`` keeps this function pure, which is
-        what lets a non-main DDP rank call it to agree on a path without
-        racing its siblings. Only the one process that owns the run passes
+        what lets a process that does not own the run call it to agree on a
+        path without racing the owner. Only the one process that owns the run passes
         ``True`` -- see `_tracked_output_dir`.
     tracked : bool, optional
         Whether the run is tracked. Default `is_tracked`: whether ``project``
@@ -99,9 +239,8 @@ def _deterministic_tracked_path(config: Any, job_type: str) -> str:
     ``output_dir/[project/]job_type/job_id``, matching exactly what
     `specter.jobs.Job` itself would resolve to. Requires ``config.job_id``
     to already be set (see `_tracked_output_dir`'s docstring for why: this
-    exists specifically for callers -- a non-main DDP rank, or a pipeline
-    computing where a *sibling* pipeline's tracked output will land --
-    that need to agree on the path without opening a real `Job`
+    exists specifically for callers -- a pipeline computing where a
+    *sibling* pipeline's tracked output will land -- that need to agree on the path without opening a real `Job`
     themselves).
 
     Parameters
@@ -176,16 +315,14 @@ def _tracked_output_dir(
     `resolve_output_dir` for the full table, including what each case
     falls back to when ``output_dir`` is unset.
     Only ``is_main`` actually opens the `Job` -- creating the directory,
-    writing ``job.json``, recording status on exit. Multi-GPU DDP dispatch
-    re-executes a pipeline's whole top-level code once per rank (see
-    `run_particle_stack`'s own ``is_main`` handling), so a non-main rank
-    must be able to compute the *same* path without touching the
-    filesystem or racing another rank to auto-assign a job id.
-    ``validate_config`` requires an explicit ``job_id`` whenever tracking
-    is combined with multi-GPU for exactly this reason -- the branch below
-    is then a pure, deterministic string join, safe for every rank to
-    compute independently and agree on, instead of each one calling
-    :class:`~specter.jobs.Job` (and racing to auto-number) itself.
+    writing ``job.json``, recording status on exit. A process that does
+    not own the run passes ``is_main=False`` and, given a pinned
+    ``job_id``, gets the *same* path as a pure, deterministic string join,
+    without touching the filesystem or racing the owner to auto-number a
+    :class:`~specter.jobs.Job`. No pipeline does so at present: Lightning's
+    launcher, which re-ran a reconstruction's whole CLI once per GPU, was
+    the reason, and the training loop that replaced it replicates only the
+    fit.
 
     Parameters
     ----------
@@ -242,8 +379,8 @@ def _seed_or_draw(seed: int | None, *, announce: bool = True) -> int:
     seed : int, optional
         The configured seed, or ``None`` to draw one.
     announce : bool, optional
-        Whether to print a drawn seed. A non-main DDP rank passes ``False``
-        so the notice appears once per run rather than once per rank.
+        Whether to print a drawn seed. A process that does not own the run
+        passes ``False`` so the notice appears once per run.
 
     Returns
     -------
@@ -251,12 +388,28 @@ def _seed_or_draw(seed: int | None, *, announce: bool = True) -> int:
         The seed the run was seeded with.
     """
     if seed is None:
-        seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
-        specter.seed(seed)
-        if announce:
-            console.print(f"[dim]No seed given -- using seed={seed}[/dim]")
-    else:
-        specter.seed(seed)
+        seed = _draw_seed(announce=announce)
+    specter.seed(seed)
+    return seed
+
+
+def _draw_seed(*, announce: bool = True) -> int:
+    """
+    A fresh seed from the global stream, printed unless `announce` is False.
+
+    Parameters
+    ----------
+    announce : bool, optional
+        Whether to print the drawn seed.
+
+    Returns
+    -------
+    int
+        A seed in ``[0, 2**31 - 1)``.
+    """
+    seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+    if announce:
+        console.print(f"[dim]No seed given -- using seed={seed}[/dim]")
     return seed
 
 
@@ -272,6 +425,31 @@ def _crowd_min_distance(configured: float | None, max_diameter: float) -> float 
     if configured is None:
         return max_diameter
     return configured
+
+
+def _absorption_alpha(config: Any, alpha: float) -> float:
+    """
+    The amplitude contrast a run images with: `alpha`, or 0 under
+    ``absorption_model="inelastic_mfp"``.
+
+    A dataset's amplitude contrast is not a measurement of absorption -- CTF
+    estimation takes it as an input and never fits it -- so under the
+    mean-free-path model it is dropped rather than allowed to override.
+    Leaving it in would double-count against the mean-free-path term, which
+    `Propagation` rejects outright. See `potential.apply_amplitude_contrast`
+    for the evidence.
+    """
+    return 0.0 if config.absorption_model == "inelastic_mfp" else alpha
+
+
+def _ice_model(config: Any) -> IceModel | None:
+    """A config's ``ice_model``, with the ``"none"`` sentinel read as None."""
+    return None if config.ice_model == "none" else config.ice_model
+
+
+def _n_frames(config: Any, dose: torch.Tensor) -> int:
+    """A config's ``n_frames``, or one frame per e/A^2 of the mean dose."""
+    return config.n_frames if config.n_frames is not None else int(dose.mean().item())
 
 
 def _mm_to_angstrom(value_mm: float) -> float:
@@ -290,22 +468,6 @@ def _print_total_time(t_start: float) -> None:
     """Print a run's closing ``Total time`` footer, measured from ``t_start``."""
     elapsed = time.perf_counter() - t_start
     console.print(f"\n[bold]Total time:[/bold] {format_elapsed(elapsed)}")
-
-
-def _uniform_sample(value: ScalarOrRange, n: int) -> torch.Tensor:
-    """Sample `n` values uniformly from a `parse_scalar_or_range` scalar or [low, high] pair."""
-    low, high = parse_scalar_or_range(value)
-    return torch.rand(n) * (high - low) + low
-
-
-def _crop_center(t: torch.Tensor, nxy: int) -> torch.Tensor:
-    """Center-crop a (..., H, W) tensor to (..., nxy, nxy). Matches Detector.forward crop."""
-    H, W = t.shape[-2], t.shape[-1]
-    if H == nxy and W == nxy:
-        return t
-    cy, cx = H // 2, W // 2
-    half = nxy // 2
-    return t[..., cy - half : cy + half + (nxy % 2), cx - half : cx + half + (nxy % 2)]
 
 
 class _HostStack:
@@ -354,18 +516,14 @@ def _save_exitwave_pair(
     Save an exit-wave tensor's magnitude and phase as separate .mrcs files,
     with `pixel_size` (Angstrom) in each header.
     """
-    import mrcfile
+    from specter.io import write_mrc
 
     if pad_fft:
-        ew = _crop_center(ew, n_pixels)
+        ew = center_crop(ew, n_pixels, dim=(-2, -1))
     os.makedirs(output_dir, exist_ok=True)
     mag_path = os.path.join(output_dir, f"{filename}_{suffix}_magnitude.mrcs")
     phase_path = os.path.join(output_dir, f"{filename}_{suffix}_phase.mrcs")
-    with mrcfile.new(mag_path, overwrite=True) as mrc:
-        mrc.set_data(ew.abs().numpy().astype("float32"))
-        mrc.voxel_size = pixel_size
+    write_mrc(mag_path, ew.abs(), pixel_size)
     console.print(f"  [green]✓[/green] {mag_path}")
-    with mrcfile.new(phase_path, overwrite=True) as mrc:
-        mrc.set_data(ew.angle().numpy().astype("float32"))
-        mrc.voxel_size = pixel_size
+    write_mrc(phase_path, ew.angle(), pixel_size)
     console.print(f"  [green]✓[/green] {phase_path}")

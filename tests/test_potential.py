@@ -21,7 +21,6 @@ from specter.potential import (
     build_atomic_potential_kernel,
     build_potential_volume_analytic_scatter_kirkland,
     build_potential_volume_analytic_scatter_lobato,
-    build_potential_volume_fftconvolve_3d,
     potential_from_deltas,
     recommended_rcut,
 )
@@ -55,9 +54,11 @@ def _column_potential(dx: float, n: int) -> float:
 
     i.e. the total potential integrated over the full 3D volume.
     """
-    V, _ = build_potential_volume_fftconvolve_3d(
-        _ATOMIC_NUMBERS, _COORDS, n_xyz=n, dx=dx, disable_tqdm=True
+    builder = PotentialBuilder(
+        n, dx, _ATOMIC_NUMBERS, progressbars=False, parameterization="kirkland"
     )
+    with torch.no_grad():
+        V = builder(_COORDS, method="3d")
     return (V.sum() * dx**3).item()
 
 
@@ -184,6 +185,30 @@ def test_shtyrov_3d_renders_each_atom_once_when_its_element_also_falls_back():
     species = ["O(HH)", "O(unmatched)"]
     both = total([0, 1], species)
     assert both == pytest.approx(total([0], species) + total([1], species), rel=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_shtyrov_3d_renders_on_a_builder_moved_to_the_gpu():
+    """
+    A species-grouped builder moved with `.to()` renders its kernel path on
+    the GPU as it does on the host. `.to()` moves the species-group buffer
+    but not `atomic_numbers`, and the Peng fallback group compared the two.
+    """
+    coords = torch.tensor([[[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0]]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        pb = PotentialBuilder(
+            48,
+            1.0,
+            torch.tensor([8, 8], dtype=torch.long),
+            parameterization="shtyrov",
+            atom_species=["O(HH)", "O(unmatched)"],
+            progressbars=False,
+        )
+    host = pb(coords, method="3d")
+    gpu = pb.to("cuda")(coords.to("cuda"), method="3d")
+    assert gpu.device.type == "cuda"
+    torch.testing.assert_close(gpu.cpu(), host, rtol=1e-4, atol=1e-5)
 
 
 def test_shtyrov_species_potential_matches_analytic_closed_form():
@@ -1147,8 +1172,10 @@ def test_potential_kernel_cache_is_transparent_and_isolated():
 
     _KERNEL_CACHE.clear()
     first = PotentialBuilder(**kwargs)
-    assert len(_KERNEL_CACHE) == 4, "one entry per unique element"
+    # The kernels are built on first use, not at construction.
+    assert len(_KERNEL_CACHE) == 0
     cold = first.atomic_potentials_3d.clone()
+    assert len(_KERNEL_CACHE) == 4, "one entry per unique element"
 
     second = PotentialBuilder(**kwargs)
     assert torch.equal(second.atomic_potentials_3d, cold)
@@ -1160,8 +1187,8 @@ def test_potential_kernel_cache_is_transparent_and_isolated():
 
     # A different voxel size is a different kernel, not a cache hit.
     other = PotentialBuilder(**{**kwargs, "dx": 1.0})
-    assert len(_KERNEL_CACHE) == 8
     assert not torch.equal(other.atomic_potentials_3d, cold)
+    assert len(_KERNEL_CACHE) == 8
 
 
 def test_potential_kernel_cache_separates_parameterizations():

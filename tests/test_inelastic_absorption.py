@@ -332,7 +332,7 @@ def test_dose_weights_raise_the_noise_floor_without_touching_the_signal() -> Non
     of Nyquist -- far larger than anything absorption does, and the term that
     dominated a sim/experiment 2D classification until it was modelled.
     """
-    from specter.microscope import Detector
+    from specter.detectors import Detector
 
     n_frames, n_bins, n = 8, 64, 64
     # Damage-aware weighting: frames are weighted nearly equally at low
@@ -389,7 +389,7 @@ def test_dose_weights_axis_is_keyed_on_absolute_frequency() -> None:
     against a measured 2.22x at 0.9 Nyquist, where the right mapping gives
     3.33x. Keying on absolute frequency is what makes a later crop harmless.
     """
-    from specter.microscope import Detector
+    from specter.detectors import Detector
 
     n_frames, n_bins, n = 8, 64, 64
     ramp = torch.linspace(0.0, 1.0, n_bins)
@@ -606,16 +606,20 @@ def test_aperture_cross_section_follows_the_ice_library_density(
 ) -> None:
     """
     The aperture rate is a number density times a cross section, and the
-    density is read from `ice.ndensity_of_amorphous_ice`, the one the
+    density is read from `constants.ndensity_of_amorphous_ice`, the one the
     icemakers and the bundled library are built at, not from a second copy.
     """
-    import specter.ice._helpers as helpers
+    import specter.constants as constants
+    from specter.ice import ndensity_of_amorphous_ice
     from specter.potential import aperture_mfp_ice
 
+    assert ndensity_of_amorphous_ice is constants.ndensity_of_amorphous_ice
     base = aperture_mfp_ice(12.0, VOLTAGE)
     assert base == pytest.approx(14_206, rel=1e-3)  # 0.94 g/cm^3
     monkeypatch.setattr(
-        helpers, "ndensity_of_amorphous_ice", 2 * helpers.ndensity_of_amorphous_ice
+        constants,
+        "ndensity_of_amorphous_ice",
+        2 * constants.ndensity_of_amorphous_ice,
     )
     assert aperture_mfp_ice(12.0, VOLTAGE) == pytest.approx(base / 2, rel=1e-12)
 

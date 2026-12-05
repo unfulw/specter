@@ -30,9 +30,11 @@ rebuilt with one more component and the earlier ones stay where they were.
 
 ## Membranes and the carbon film
 
-A `MembraneGenerator` draws one closed membrane: here a vesicle whose surface
-is a spherical-harmonic perturbation of an ellipsoid with semi-axes drawn
-from 200–320 Å, rendered as a 37 Å lipid bilayer and studded with
+A `MembraneGenerator` draws one organelle of a given `kind`: here a vesicle,
+a prolate spheroid with a mean radius drawn from 180–240 Å, a long-to-short
+axis ratio from 1.0–1.15 and a smooth surface relief of 5–25 Å (see
+[Organelle kinds](../concepts/membrane-shape/organelles.md)), rendered as a
+37 Å lipid bilayer and studded with
 bacteriorhodopsin (`1C3W`; Luecke et al. 1999) at 20 sites per vesicle. `MembraneInstance` wraps
 each one for the tomogram, which places it by collision-rejecting random
 placement. `CarbonFilmSpec` paints the edge of the carbon support into the
@@ -46,11 +48,11 @@ field before anything else is placed:
 --8<-- "docs-includes/tutorials/cellular_specimens-membranes.txt"
 ```
 
-One of the three requested vesicles did not fit beside the others and the
-film, and the generator drops it with a warning rather than letting it
-overlap. `gen.membrane_instances` is the request and
+All three requested vesicles fit beside each other and the film. A vesicle
+that finds no position is dropped with a warning rather than left to
+overlap, so `gen.membrane_instances` is the request and
 `gen.placed_membrane_instances` what was placed; compare the two when you
-need a count. The two placed vesicles carry 40 transmembrane proteins.
+need a count. The three placed vesicles carry 60 transmembrane proteins.
 
 ## The cytoskeleton
 
@@ -111,15 +113,15 @@ vesicles:
 ///caption
 The specimen projected along the beam after each stage, each panel on its
 own grey scale: the vesicles and the carbon film along one edge; then actin
-filaments and two microtubules; then six gold beads; then 1,684 packed
+filaments and two microtubules; then six gold beads; then 1,784 packed
 proteins. The vesicles, filaments and beads keep their positions from stage
 to stage.
 ///
 
 Both targets, the human 80S ribosome (`6QZP`; Natchiar et al. 2017) and
 human apoferritin (`7VD8`; Fan et al. 2021), reached their exact counts. The
-filler stopped at 1,644 cytosolic copies of 11 species and 16 RuBisCO
-complexes (`1BXN`; Hansen et al. 1999) in the two small lumens. In the final panel the dense protein fill lowers the contrast of the
+filler stopped at 1,753 cytosolic copies from a pool of 11 species and 7 RuBisCO
+complexes (`1BXN`; Hansen et al. 1999) in the three small lumens. In the final panel the dense protein fill lowers the contrast of the
 vesicles and microtubules, while the gold beads still stand out.
 
 ## Ground truth
@@ -139,9 +141,9 @@ as copick-style (Ermel et al. 2026) `.ndjson` files:
 --8<-- "docs-includes/tutorials/cellular_specimens-ground-truth.txt"
 ```
 
-The 1,740 instance ids account for every placed object: 40 transmembrane
+The 1,860 instance ids account for every placed object: 60 transmembrane
 proteins, 8 actin filaments and 2 microtubules (one id each, however many
-monomers they contain), 6 beads, 24 targets and 1,660 filler proteins.
+monomers they contain), 6 beads, 24 targets and 1,760 filler proteins.
 Filaments and microtubules also get a `_path.ndjson` file, one entry per
 filament or tube, alongside the monomer picks. Filler picks are written by
 default; pass `include_filler=False` to keep only the targets.
@@ -161,9 +163,9 @@ and the picks of the two target species over the projected specimen
 (right).
 ///
 
-The regions come from topology rather than geometry: empty space that
-reaches a face of the box is cytosol and space sealed inside a membrane is
-lumen, which is why a lumen filler species cannot leak out of a vesicle.
+The regions come from each membrane's own solid: space inside a membrane
+is lumen, even where the box cuts the organelle open, and the rest is
+cytosol, which is why a lumen filler species cannot leak out of a vesicle.
 [Regions](../concepts/cryoet-specimen/index.md#regions) and
 [Ground truth](../concepts/cryoet-specimen/index.md#ground-truth) describe
 both in full.

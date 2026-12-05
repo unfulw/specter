@@ -3,13 +3,23 @@ field and its specimen generator divide them."""
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 
 import pytest
 import torch
 
-from specter.imaging import Field, Specimen
-from specter.settings import Crowding, Ice, Packing, Propagation, bundle_from_config
+from specter.config import ParticleStackConfig
+from specter.imaging import ExitWave, Field, Specimen
+from specter.pipelines._common import _Microscope
+from specter.settings import (
+    Crowding,
+    Envelopes,
+    Ice,
+    Packing,
+    Propagation,
+    bundle_from_config,
+)
 from specter.specimen import MicrographSpecimenGenerator
 
 
@@ -47,6 +57,48 @@ def test_bundle_from_config_prefix_and_overrides():
     assert packing.max_retries == 7
     assert packing.n_orientations == 12
     assert packing.gap == 0.0
+
+
+# Which settings-group fields each pipeline config supplies to
+# `bundle_from_config`. A field missing here silently takes the group's own
+# default, so a rename on either side changes a run without failing it; this
+# table makes it fail. Update it deliberately when a field is added.
+_BUNDLED_FIELDS = {
+    ("ParticleStackConfig", "Camera", ""): ['detector_model', 'detector_pixel_size', 'dose_weights_max_frequency', 'dose_weights_path', 'n_frames', 'noise_model'],
+    ("ParticleStackConfig", "Envelopes", ""): ['cc', 'convergence_angle', 'deltaI_I', 'deltaV_V', 'dose_envelope', 'dose_envelope_target', 'energy_spread', 'temporal_coherence'],
+    ("ParticleStackConfig", "Crowding", "crowd_"): ['chunk_size', 'max_distance_xy', 'max_distance_z', 'method', 'min_distance', 'n_points', 'seed'],
+    ("ParticleStackConfig", "Ice", "ice_"): ['cache_dir', 'model', 'motion_variance', 'relax_steps', 'thickness'],
+    ("ParticleStackConfig", "Propagation", ""): ['absorption_model', 'alpha', 'ews_curvature_sign', 'inelastic_mfp_solvent', 'inelastic_mfp_specimen', 'klim', 'oversample', 'pad_fft', 'rotate_mode', 'scattering_model', 'slice_thickness'],
+    ("MicrographConfig", "Camera", ""): ['detector_model', 'n_frames', 'noise_model'],
+    ("MicrographConfig", "Envelopes", ""): ['cc', 'convergence_angle', 'deltaI_I', 'deltaV_V', 'dose_envelope', 'dose_envelope_target', 'energy_spread', 'temporal_coherence'],
+    ("MicrographConfig", "Crowding", "crowd_"): ['chunk_size', 'max_distance_z', 'min_distance'],
+    ("MicrographConfig", "Ice", "ice_"): ['cache_dir', 'model', 'motion_variance', 'profile', 'thickness'],
+    ("MicrographConfig", "Packing", "packing_"): ['backend', 'gap', 'max_retries', 'seed', 'stall_patience'],
+    ("MicrographConfig", "Propagation", ""): ['absorption_model', 'alpha', 'inelastic_mfp_solvent', 'inelastic_mfp_specimen', 'klim', 'oversample', 'pad_fft', 'scattering_model'],
+    ("TiltSeriesConfig", "Camera", ""): ['detector_model', 'n_frames', 'noise_model'],
+    ("TiltSeriesConfig", "Envelopes", ""): ['cc', 'convergence_angle', 'deltaI_I', 'deltaV_V', 'dose_envelope', 'dose_envelope_target', 'energy_spread', 'temporal_coherence'],
+    ("TiltSeriesConfig", "Deformation", "deformation_"): ['burst_dose', 'correlation_length', 'height', 'hole_offset', 'hole_radius', 'model'],
+    ("TiltSeriesConfig", "Ice", "ice_"): ['cache_dir', 'model', 'motion_variance', 'relax_steps'],
+    ("TiltSeriesConfig", "TiltGeometry", ""): ['tilt_axis'],
+    ("TiltSeriesConfig", "Propagation", ""): ['absorption_model', 'alpha', 'inelastic_mfp_solvent', 'inelastic_mfp_specimen', 'klim', 'oversample', 'pad_fft', 'scattering_model'],
+    ("ReconstructionConfig", "Propagation", ""): ['alpha', 'ews_curvature_sign', 'klim', 'rotate_mode', 'scattering_model'],
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(("config", "bundle", "prefix"), sorted(_BUNDLED_FIELDS))
+def test_bundle_from_config_reads_the_pinned_fields(config, bundle, prefix):
+    import dataclasses
+
+    from specter import config as configs
+    from specter import settings
+
+    config_fields = {f.name for f in dataclasses.fields(getattr(configs, config))}
+    read = sorted(
+        f.name
+        for f in dataclasses.fields(getattr(settings, bundle))
+        if prefix + f.name in config_fields
+    )
+    assert read == _BUNDLED_FIELDS[(config, bundle, prefix)]
 
 
 def test_specimen_generator_derives_nz_from_the_ice(small_volume):
@@ -107,3 +159,16 @@ def test_a_verb_takes_its_settings_group_or_its_fields_never_both() -> None:
         specimen.crowd(Crowding(min_distance=4.0), max_distance_z=2.0)
     with pytest.raises(TypeError, match="not both"):
         specimen.plan(propagation=Propagation(), oversample=1)
+
+
+def test_envelopes_cc_is_in_the_unit_intensity_takes() -> None:
+    """`Envelopes.cc` is in mm, as `ExitWave.intensity(cc=)` and the configs
+    are, so it can be passed on as is. It used to hold Angstrom (2.7e7),
+    which `intensity` would have scaled by another 1e7."""
+    intensity_default = inspect.signature(ExitWave.intensity).parameters["cc"].default
+    assert (
+        Envelopes().cc == intensity_default == ParticleStackConfig(pdb_source="1abc").cc
+    )
+
+    microscope = _Microscope.from_config(ParticleStackConfig(pdb_source="1abc", cc=1.4))
+    assert microscope.envelopes.cc == 1.4

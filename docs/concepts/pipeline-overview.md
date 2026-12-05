@@ -47,8 +47,8 @@ the underlying math.
 5. **Specimen radiation damage** *(optional)*. Under
    `dose_envelope_target="specimen"`, SPECTER applies the dose envelope to
    the specimen's 3D potential, crowding neighbours included, before the
-   ice is added. The occupancy that weights the ice is read from the
-   undamaged specimen. See [Aberrations](aberrations.md#envelopes).
+   ice is added. In a particle stack the occupancy that weights the ice
+   takes the same envelope. See [Aberrations](aberrations.md#envelopes).
 6. **Ice (solvation)** *(optional)*. SPECTER adds an amorphous ice
    volume, weighting it in each voxel by the fraction that the specimen
    leaves free: \(1 - \mathrm{clamp}(\bar V / 7.0\,\mathrm{V}, 0, 1)\),
@@ -86,10 +86,14 @@ differently but hand it to the same downstream chain.
   every `scatter` call: it rotates the coordinates, then `PotentialBuilder`
   voxelizes them. This is the more expensive path per image, and the one
   that keeps gradients with respect to the atomic coordinates.
-- **`Specimen`** with a pre-built volume rotates the *volume* itself for
-  each image (`grid_sample`, or a Fourier-space rotation when
-  `rotate_mode="fourier"`; see
-  [Conventions](conventions.md#applying-a-pose-real-space-or-fourier-space)).
+- **`Specimen`** with a pre-built volume poses the *volume* itself for
+  each image, without interpolation by default: a single-scatter model
+  samples the volume's transform on the posed Ewald surface
+  (`rotate_mode="surface"`), and multislice, or any model on a specimen
+  dressed with crowding, ice or damage, rotates the volume through its
+  transform (`"exact"`). Trilinear interpolation (`"real"`, `"fourier"`)
+  is available on request; see
+  [Conventions](conventions.md#applying-a-pose-real-space-or-fourier-space).
   It is cheaper per image than the coordinate path, at the cost of losing
   per-atom gradients. `Specimen.crowd`, `Specimen.damage` and
   `Specimen.solvate` record stages 3, 5 and 6, which `scatter` applies to

@@ -25,7 +25,7 @@ import pytest
 import torch
 from scipy.optimize import brentq
 
-from specter.microscope import Detector
+from specter.detectors import Detector
 
 # Enough seeds to average out the +-5% per-call cell-size jitter in the grid
 # rule; too few makes the measured area noisy by several percent.
@@ -249,7 +249,7 @@ def test_scatter_coincidence_matches_stable_sort(
     """Keep exactly the same arrivals, including at the cell-width bounds."""
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
-    import specter.microscope as microscope
+    import specter.detectors._detector as detector_module
 
     detector = Detector(pixel_size=1.059)
     torch.manual_seed(19)
@@ -264,7 +264,7 @@ def test_scatter_coincidence_matches_stable_sort(
         lambda *a, generator=None, **kw: torch.full(a, cell_jitter, **kw),
     )
     with monkeypatch.context() as ref:
-        ref.setattr(microscope, "_COINCIDENCE_MAX_DENSE_CELLS", 0)
+        ref.setattr(detector_module, "_COINCIDENCE_MAX_DENSE_CELLS", 0)
         torch.manual_seed(5)
         expected = detector.apply_detector_physics(intensity, 1.059, 0.8, radius)
         expected_next_random = torch.rand(8, device=device)
@@ -331,7 +331,7 @@ def test_batched_detection_matches_per_image_coincidence(weighted: bool) -> None
 def test_dose_weights_without_coincidence_loss() -> None:
     """dose_weights with coincidence_radius=0 is a weighted sum of plain
     Poisson frames; it used to divide by a zero coincidence-cell side."""
-    from specter.microscope import Detector
+    from specter.detectors import Detector
 
     n, n_frames = 32, 4
     det = Detector(
@@ -408,3 +408,82 @@ def test_camera_rejects_a_non_positive_detector_pixel() -> None:
 
     with pytest.raises(ValueError, match="detector_pixel_size"):
         Camera(detector_pixel_size=0.0)
+
+
+def test_unknown_aberration_model_is_rejected() -> None:
+    with pytest.raises(ValueError, match="aberration_model"):
+        Detector(pixel_size=1.0, aberration_model="nonlinar")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "k3_300kv",
+        "k2_300kv",
+        "falcon4i_300kv",
+        "falcon4i_200kv",
+        "falcon3ec_300kv",
+        "perfect",
+    ],
+)
+def test_mtf_is_float32_and_one_curve_on_both_paths(preset: str) -> None:
+    """Every preset is float32, and a physical pixel that equals the image's
+    in all but rounding gives the preset's own MTF, corners included: both
+    paths continue the curve past Nyquist rather than one holding its last
+    value (which differed by up to 0.58 at the corners)."""
+    from specter.detectors import detector_mtf
+
+    native = detector_mtf(preset, 64, 1.0)
+    via_physical = detector_mtf(preset, 64, 1.0, physical_pixel_size=1.0 + 1e-9)
+    assert native.dtype == via_physical.dtype == torch.float32
+    assert float((native - via_physical).abs().max()) < 5e-3
+
+
+def test_low_frequency_noise_power_gives_the_exclusion_area() -> None:
+    """
+    For flat illumination the noise power at low spatial frequency, divided by
+    the mean count, is ``1 - pi r^2 m`` with ``m`` the counts per pixel per
+    frame: each exclusion cell records at most one electron, so its count is
+    Bernoulli and the variance of a large region falls below Poisson by the
+    cell's occupancy. This is the relation the shipped Falcon 4i radius was
+    measured with, so the model must satisfy it.
+    """
+    radius, size, n_frames, incident = 2.0, 512, 64, 0.05
+    detector = Detector(
+        pixel_size=1.0, noise_model="poisson", n_frames=n_frames, progressbars=False
+    )
+    torch.manual_seed(0)
+    img = detector.apply_coincidence(
+        torch.full((size, size), incident * n_frames), 0.0, radius
+    ).double()
+    counts_per_frame = img.mean().item() / n_frames
+    power = torch.fft.fft2(img - img.mean()).abs() ** 2 / size**2 / img.mean()
+    freq = torch.fft.fftfreq(size)
+    k = torch.sqrt(freq[:, None] ** 2 + freq[None, :] ** 2)
+    low = power[(k > 0) & (k < 0.03)].mean().item()
+    assert low == pytest.approx(1 - math.pi * radius**2 * counts_per_frame, abs=0.07)
+    assert power[k > 0.4].mean().item() == pytest.approx(1.0, abs=0.03)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_a_flipped_count_stays_in_its_pixel() -> None:
+    """
+    A seeded image whose intensity moves by the forward pass's own float
+    noise (2e-5) keeps all but the few pixels whose counts flip: each
+    frame draws from its own key and each electron from a hash of its
+    pixel and rank, so one flip does not reshuffle every later draw. With
+    one shared stream it moved 83% of the pixels of a 40-frame image.
+    """
+    det = Detector(
+        pixel_size=1.0, n_frames=40, noise_model="poisson", progressbars=False
+    )
+    g = torch.Generator().manual_seed(3)
+    img = ((1 + 0.3 * torch.rand(256, 256, generator=g)) * 20.0).cuda()
+
+    def draw(x: torch.Tensor) -> torch.Tensor:
+        generator = torch.Generator(device="cuda").manual_seed(11)
+        return det._apply_coincidence(x, 2.0, None, generator=generator)
+
+    a, b, c = draw(img), draw(img * (1 + 2e-5)), draw(img)
+    assert torch.equal(a, c)
+    assert float((a != b).float().mean()) < 1e-3

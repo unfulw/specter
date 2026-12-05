@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ._common_fields import (
+    monomer_library_path_setting,
+    pdb_cache_dir_setting,
     job_id_setting,
     output_dir_setting,
     project_setting,
@@ -13,9 +15,8 @@ from ._common_fields import (
 from ._field import help_of, setting
 from typing import Any, ClassVar, Literal
 
-from ._paths import default_pdb_cache_dir
 from ._scalar_range import ScalarOrRange
-from specter.options import ScatteringFactors
+from specter.options import ScatteringFactors, TiltAxis
 
 
 @dataclass
@@ -208,62 +209,73 @@ class TomogramConfig:
             "being rejected outright. TOML-only (list[bool])."
         ),
     )
-    # Relative to the current working directory, like any other CLI path
-    # argument -- see default_pdb_cache_dir for the unset case.
-    pdb_cache_dir: str = setting(
-        factory=default_pdb_cache_dir,
+    # Unset (default): the volume is exactly target_shape, and a tilt series
+    # of it mirrors its edges to fill what a tilted beam sees beyond them.
+    # Set: target_shape stays the field of view, and the volume is built
+    # wider around it (pipelines._tomogram.tilt_canvas_shape), so every tilt
+    # up to this angle images real specimen rather than a reflection.
+    max_tilt_angle: float | None = setting(
+        None,
         help=(
-            "Where downloaded PDB/mmCIF structures are cached. An "
-            "input cache shared by every run, not an output location -- job tracking "
-            "does not redirect it."
+            "Largest tilt, in degrees, a tilt series of this tomogram will "
+            "reach. Unset = the volume is exactly target_shape, and a tilted "
+            "view mirrors its edges to fill what lies beyond them. Set = "
+            "target_shape is the field of view and the volume is built wider "
+            "across tilt_axis to hold everything a view at this tilt passes "
+            "through, with each n_copies scaled by the added area; picks and "
+            "label volumes cover the whole volume. A 300 x 1200 x 1200 field "
+            "at 60 degrees becomes 300 x 1280 x 2936 about y."
+        ),
+        range=(0.0, 89.0),
+    )
+    tilt_axis: TiltAxis = setting(
+        "y",
+        help=(
+            "Only used with max_tilt_angle: the axis the tilt series will "
+            "tilt about, the same as its own tilt_axis. The volume is "
+            "widened along the other axis."
         ),
     )
+    # Relative to the current working directory, like any other CLI path
+    # argument -- see default_pdb_cache_dir for the unset case.
+    pdb_cache_dir: str = pdb_cache_dir_setting()
     seed: int | None = seed_setting(
         "specimen assembly: placement, orientations and membrane shapes",
-        "Tomogram i of --n_tomograms uses seed + i. Unset leaves the run "
-        "unseeded, so every run differs.",
+        "Each of --n_tomograms gets its own seed derived from this one. Unset "
+        "draws one and prints it, so every run differs and any run can be "
+        "repeated.",
     )
 
-    # --- Organic membrane (optional) ---
-    # One or more dicts, [[membrane]] tables -- one membrane TEMPLATE each,
-    # composited into the shared tomogram (see specter.specimen.tomogram.
-    # MembraneInstance). Empty (default): no membrane at all -- the whole
-    # tomogram is then one cytosol region. Keys are passed as **kwargs
-    # straight into specter.specimen.membrane.MembraneGenerator -- e.g.
-    # {"shape_backend": "spherical_harmonics", "sh_axes": [300.0, 300.0,
-    # 300.0], "sh_amplitude": 0.15, "bilayer_thickness": 37.0} -- PLUS
-    # three keys not real MembraneGenerator kwargs, popped before that call:
-    #   - "n_copies" (int, default 1): expands this one entry into that
-    #     many independent instances sharing the same template, each its
-    #     own seed (config.seed + i, restarting at i=0 per entry -- editing/
-    #     adding another [[membrane]] entry never perturbs an earlier
-    #     entry's own instances). Every instance's position is resolved via
-    #     collision-rejecting random placement against every other instance
-    #     (see TomogramSpecimenGenerator's own docstring) -- an instance
-    #     that doesn't fit is dropped, not retried. There is no manual-
-    #     placement override.
-    #   - "target_shape" = [Z, Y, X] voxels. Default omitted (None):
-    #     MembraneGenerator auto-sizes a small local working grid from the
-    #     organelle's own size (see its own docstring) instead of every
-    #     instance rendering on a grid the size of the WHOLE tomogram
-    #     canvas. Give it explicitly only if this instance genuinely needs
-    #     a specific working-grid size.
-    # voxel_size/seed/device/pdb_cache_dir still come from this config's own
-    # voxel_size/seed/device/pdb_cache_dir fields for every instance, not from
-    # this dict (shape_backend one of "spherical_harmonics" (default) or
-    # "swept_spline").
+    # --- Membranes (optional) ---
+    # [[membrane]] tables, one organelle TEMPLATE each, composited into the
+    # shared tomogram (specter.specimen.tomogram.MembraneInstance). Empty
+    # (default): no membrane, and the whole tomogram is one cytosol region.
+    # A table names a `kind` ("vesicle", "tubules", "cisterna",
+    # "mitochondrion") and any of that kind's settings, each a scalar or a
+    # [low, high] range drawn per instance, e.g. {"kind": "vesicle",
+    # "radius": [200.0, 300.0], "n_copies": 3}. The keys are passed to
+    # specter.specimen.membrane.MembraneGenerator, except two:
+    #   - "n_copies" (int, default 1): that many independent instances of
+    #     the template, each seeded from (config.seed, entry, copy), so
+    #     that editing an entry never changes another one's instances.
+    #     Positions come from collision-rejecting random
+    #     placement; an instance that does not fit is dropped.
+    #   - "target_shape" = [Z, Y, X] voxels. Default omitted: sized to the
+    #     organelle that was drawn.
+    # voxel_size, seed, device and pdb_cache_dir come from this config.
     membrane: list[dict[str, Any]] = setting(
         factory=list,
         help=(
-            "One or more MembraneGenerator kwargs dicts (TOML-only, "
-            "[[membrane]] tables, one per composited TEMPLATE) -- optional, empty "
-            "by default (no membrane at all; the whole tomogram is then one "
-            "cytosol region). e.g. {'shape_backend': 'spherical_harmonics', "
-            "'n_copies': 3}. See MembraneGenerator's own docstring for the full "
-            "per-backend parameter set; plus 'n_copies' (int, default 1, expands "
-            "one entry into that many independently-seeded instances, each "
-            "collision-rejecting-random-placed) and 'target_shape' (default "
-            "omitted = auto-sized per instance)."
+            "Membrane-bound organelles (TOML only, one [[membrane]] table per "
+            "template); empty by default, which leaves the whole tomogram one "
+            "cytosol region. Each table names a kind ('vesicle', 'tubules', "
+            "'cisterna' or 'mitochondrion') and any of that kind's settings, "
+            "each a scalar or a [low, high] range in Angstrom: vesicle "
+            "radius/elongation/undulation/layers; tubules radius/length/"
+            "branches; cisterna diameter/lumen_width/fenestrations; "
+            "mitochondrion radius/length/crista_spacing/membrane_gap. "
+            "'n_copies' (default 1) places that many independently drawn "
+            "instances; a size left unset is held to what the box can hold."
         ),
     )
     # Each {"pdb_source": <code or path>, "n_copies": 1, "parameterization":
@@ -356,16 +368,7 @@ class TomogramConfig:
     # Unset falls back to $CLIBD_MON. A field as well as a variable because
     # the library changes the rendered potential, so a run should be
     # reproducible from its own config -- see ParticleStackConfig's own note.
-    monomer_library_path: str | None = setting(
-        None,
-        help=(
-            "Path to a Monomer Library "
-            "(https://github.com/MonomerLibrary/monomers), which completes a "
-            "structure's bond topology and hydrogens so Shtyrov species resolve. "
-            "Unset falls back to $CLIBD_MON. Without one, around 44% of a "
-            "hydrogen-free protein falls back to per-element Peng factors."
-        ),
-    )
+    monomer_library_path: str | None = monomer_library_path_setting()
     # Off by default: a deposited B-factor is refinement output, not a
     # measured mean-square displacement, and applying a structure's own
     # column silently makes the rendered specimen depend on who deposited
@@ -619,8 +622,7 @@ class TomogramConfig:
             "get their own concurrent build pass). Default 1 (serial, original "
             "behaviour) -- raise for tomograms with several species, especially "
             "with n_copies>1 [[membrane]] entries (all instances of one entry "
-            "share one render pass). Set to 'auto' (TOML/Python config only -- the "
-            "--render_workers CLI flag stays integer-only) to pick min(n_species, "
+            "share one render pass). Set to 'auto' to pick min(n_species, "
             "8) per pool automatically, the measured sweet spot from a full "
             "production-scale sweep -- see "
             "specter.specimen._parallel_render.recommend_render_workers. Round-"

@@ -9,24 +9,26 @@ from __future__ import annotations
 from specter import logger
 
 import os
+import warnings
 from pathlib import Path
-from dataclasses import asdict
-from typing import Any
+from dataclasses import asdict, replace
+from typing import Any, Literal
 
-import mrcfile
 import torch
 import torch.nn as nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LRScheduler
 
+from .._defaults import LR_DECAY, SCHEDULER
+from ..io import read_mrc
+from .. import nufft
 from ..imaging import CTF, Exposure, Poses, Specimen
-from ..plots import (
-    HALFMAP_FSC_THRESHOLD,
-    MAP_TO_MODEL_FSC_THRESHOLD,
-    resolution_between,
-)
+from ..fsc import MAP_TO_MODEL_FSC_THRESHOLD, FSCCurve, fsc_curve
 from ..symmetries import apply_symmetry, get_rotation_matrices
 from ._base_reconstructor import _BaseReconstructor
+from ._converge import ADJOINT_TOLERANCE, out_of_memory
+from ._resolution import EXACT_SUPPORT_INNER, exact_rotation_support
+from ._memory import BatchPrediction, predict_batchsize
 from ._io import (
     save_fsc_figure,
     save_halfmap_fsc_figure,
@@ -35,6 +37,10 @@ from ._io import (
 from ._losses import mse_loss
 from ..settings import Optics, Propagation
 from specter.options import Scheduler, SymmetryMode
+
+#: Share of the FSC mask's weight beyond the exact-rotation window's flat
+#: region above which `Reconstructor` warns.
+_SUPPORT_WARNING_FRACTION = 0.01
 
 
 class Reconstructor(_BaseReconstructor):
@@ -95,19 +101,37 @@ class Reconstructor(_BaseReconstructor):
         aggressively over the configured run, which is useful for short
         screening jobs (the one-cycle policy of Smith & Topin [2]_).
         ``"CosineAnnealingWarmRestarts"`` is SGDR [1]_.
+        ``"MultiplicativeLR"`` builds an ``ExponentialLR`` decaying the LR
+        by a factor 0.9999 per step.
     symmetry : str, optional
         Symmetry group to enforce (e.g. "C3", "D2"). None disables symmetry.
     propagation : Propagation, optional
         How the forward model computes the exit wave, including the
         amplitude contrast ratio. The same object the simulator that
         produced the data was built with, when it was simulated. Default
-        ``Propagation()``. ``absorption_model="inelastic_mfp"`` is rejected;
-        absorption comes from `alpha` alone.
+        ``Propagation()``. An unset ``rotate_mode`` is paired with
+        ``scattering_model`` (`Propagation.rotation`): ``"surface"`` for the
+        single-scatter models and ``"exact"`` for multislice and kinematic,
+        neither of which interpolates, and both of which carry gradients to
+        the rotations and shifts that `lr_R` and `lr_T` refine.
+        ``absorption_model="inelastic_mfp"`` is rejected; absorption comes
+        from `alpha` alone.
     optics : Optics, optional
         The aberration engine and phase plate. Default ``Optics()``.
         `Envelopes` and `Camera` are deliberately not accepted: neither can
         be determined from a dataset, so their high-frequency loss is
         absorbed into the reconstructed volume rather than assumed.
+    micro_batchsize : int or "auto", optional
+        Particles per forward and backward pass within one optimiser step.
+        A batch larger than this is split into chunks whose gradients are
+        accumulated, each chunk's loss weighted by its share of the batch,
+        before the optimisers step once: the same update as the whole batch
+        in one pass, to float rounding, in the memory of one chunk. ``"auto"``
+        predicts the largest chunk that fits in device memory from probes of
+        small chunks on the first step (see
+        `specter.ghostbuster._memory.predict_batchsize`), and halves it on a
+        PyTorch out-of-memory error, redoing the step; on the CPU the chunk is
+        the batch. Default ``"auto"``; None runs each batch in one pass.
     run_dir : str or Path, optional
         Directory to write per-epoch volumes, final volume, and metadata into.
         ``None`` disables all file output.
@@ -143,8 +167,8 @@ class Reconstructor(_BaseReconstructor):
         lr_R: float | None = None,
         lr_T: float | None = None,
         lr_D: float | None = None,
-        lr_decay: float = 0.1,
-        scheduler: Scheduler = "LambdaLR",
+        lr_decay: float = LR_DECAY,
+        scheduler: Scheduler = SCHEDULER,
         kmask: torch.Tensor | None = None,
         scale: torch.Tensor | None = None,
         fsc_ref: torch.Tensor | str | Path | None = None,
@@ -153,7 +177,7 @@ class Reconstructor(_BaseReconstructor):
         symmetry: str | None = None,
         symmetry_batchsize: int | None = None,
         symmetry_mode: SymmetryMode = "exact",
-        use_cpu_for_symmetry: bool = False,
+        micro_batchsize: int | Literal["auto"] | None = "auto",
         tag: str = "untagged",
         run_dir: str | Path | None = None,
         halfset_label: str | None = None,
@@ -167,7 +191,9 @@ class Reconstructor(_BaseReconstructor):
                 "'alpha'."
             )
 
-        self.save_hyperparameters(
+        self._save_hyperparameters(
+            Reconstructor.__init__,
+            locals(),
             ignore=[
                 "V",
                 "quaternions",
@@ -182,13 +208,16 @@ class Reconstructor(_BaseReconstructor):
                 "fsc_mask",
                 "run_dir",
                 "halfset_label",
-            ]
+            ],
         )
         self._run_dir: Path | None = Path(run_dir) if run_dir is not None else None
         self._halfset_label: str | None = halfset_label
         #: Per-epoch FSC resolutions, accumulated in memory rather than written
         #: to their own file per epoch -- see `results_summary`.
         self._epoch_resolutions: list[dict[str, Any]] = []
+        #: The CryoSPARC map against `fsc_ref`, drawn beside every epoch's
+        #: curve; neither changes during a run, so it is computed once.
+        self._cryosparc_curve: FSCCurve | None = None
         #: Hyperparameters and array-save metadata from `on_fit_start`,
         #: accumulated rather than written to their own `params<suffix>.json`.
         self._extra_params: dict[str, Any] = {}
@@ -197,9 +226,8 @@ class Reconstructor(_BaseReconstructor):
         self._final_metrics: dict[str, Any] | None = None
 
         self._setup_optimization_state(lr, lr_R, lr_T, lr_D, lr_decay, scheduler)
-        self._setup_symmetry(
-            symmetry, symmetry_batchsize, symmetry_mode, use_cpu_for_symmetry
-        )
+        self._setup_micro_batchsize(micro_batchsize)
+        self._setup_symmetry(symmetry, symmetry_batchsize, symmetry_mode)
         self.register_buffer("kmask", kmask)
         self._load_fsc_and_refs(fsc_ref, fsc_mask, cryosparc_ref)
 
@@ -215,15 +243,73 @@ class Reconstructor(_BaseReconstructor):
         self._register_anisomag_and_scale(anisomag, scale, quaternions.shape[0])
 
         # imaging models
-        if propagation.rotate_mode == "surface" and lr_R is not None:
-            raise ValueError(
-                "rotate_mode='surface' does not refine rotations: the sampled "
-                "transform carries no gradient to the pose. Leave lr_R unset or "
-                "use rotate_mode='real'."
-            )
+        # The mode paired with the scattering model; every mode carries
+        # gradients to the rotations and shifts.
+        propagation = replace(propagation, rotate_mode=propagation.rotation())
         self.propagation = propagation
         self.optics = optics
         self._register_bfactor(bfactor, quaternions.shape[0])
+        self._register_support()
+
+    def _register_support(self) -> None:
+        """
+        The window `forward` applies to the map under ``"exact"`` or ``"surface"``; None otherwise.
+
+        An exact rotation is periodic: density the fit puts in the box's
+        corners re-enters the posed volume at the opposite face. The surface
+        sampling brings the same density into the image: what projects past
+        the image's edge returns at the opposite one, since the image is
+        sampled on the box's own frequency grid, and nothing is clipped along
+        the beam. For corner density the two give the same image (a blob at
+        0.78 of half a 64 box, turned 45 degrees either way, lands on the same
+        pixel with the same integrated phase), and a reconstruction through
+        either is the same to four decimals windowed or not. Windowed,
+        the map is held inside its inscribed sphere, which a particle
+        reconstruction occupies anyway. On EMPIAR-10551 (box 432, 5,000
+        particles a half, Rytov) the unwindowed fit put 4.1% of its energy
+        outside 0.93 of half the box against 1.1%, and predicted the other half's
+        images worse by 20.8 nats a particle (99.3% of particles), its
+        unmasked half-map FSC 1.988 A against 1.871 A. The simulators do not
+        window: there the template is known, and the window would delete its
+        density instead of noise. Not a checkpoint field: it is rebuilt from
+        the box size.
+        """
+        support = None
+        if self.propagation.rotate_mode in ("exact", "surface"):
+            n = int(self.V.shape[-1])
+            support = exact_rotation_support(n).to(self.V.device)
+            self._warn_beyond_support(n)
+        self.register_buffer("support", support, persistent=False)
+
+    def _warn_beyond_support(self, n: int) -> None:
+        """
+        Warn when the FSC mask reaches past the window's flat region.
+
+        The mask is the caller's statement of where the particle lies. The
+        starting map is not checked: in the converged solve it is the run's
+        own windowed Adam map, whose taper alone holds about 4% of its
+        absolute density.
+        """
+        mask = self.fsc_mask
+        if not isinstance(mask, torch.Tensor) or tuple(mask.shape) != (n,) * 3:
+            return
+        weight = mask.detach().float().abs().cpu()
+        total = float(weight.sum())
+        if total == 0.0:
+            return
+        r = torch.arange(n, dtype=torch.float32) - n // 2
+        radius = torch.sqrt(
+            r[:, None, None] ** 2 + r[None, :, None] ** 2 + r[None, None] ** 2
+        )
+        flat = EXACT_SUPPORT_INNER * n / 2
+        fraction = float(weight[radius > flat].sum()) / total
+        if fraction > _SUPPORT_WARNING_FRACTION:
+            warnings.warn(
+                f"{fraction:.1%} of fsc_mask lies more than {flat:.0f} voxels "
+                "from the centre, where rotate_mode='exact' tapers the map to "
+                "zero; the particle may not fit the box.",
+                stacklevel=4,
+            )
 
     def _setup_optimization_state(
         self,
@@ -235,8 +321,6 @@ class Reconstructor(_BaseReconstructor):
         scheduler: Scheduler,
     ) -> None:
         """Configure manual-optimisation mode, per-parameter LRs, and loss logs."""
-        # Always use manual optimization to handle masking and multiple optimizers consistently
-        self.automatic_optimization = False
         if all(l_rate is None for l_rate in [lr, lr_R, lr_T, lr_D]):
             logger.info("Non-optimization mode.")
         elif sum(l_rate is None for l_rate in [lr, lr_R, lr_T, lr_D]) == 3:
@@ -252,12 +336,31 @@ class Reconstructor(_BaseReconstructor):
         self.scheduler = scheduler
         self._init_loss_logs()
 
+    def _setup_micro_batchsize(
+        self, micro_batchsize: int | Literal["auto"] | None
+    ) -> None:
+        """Check and store the gradient-accumulation chunk size."""
+        if micro_batchsize is not None and micro_batchsize != "auto":
+            if (
+                not isinstance(micro_batchsize, int)
+                or isinstance(micro_batchsize, bool)
+                or micro_batchsize < 1
+            ):
+                raise ValueError(
+                    f"micro_batchsize={micro_batchsize!r} must be a positive "
+                    "integer, 'auto' or None."
+                )
+        self.micro_batchsize = micro_batchsize
+        #: The chunk size "auto" has settled on; None until its first step.
+        self._auto_micro_batchsize: int | None = None
+        #: Whether "auto" empties PyTorch's cache before each step.
+        self._empty_cache_each_step = False
+
     def _setup_symmetry(
         self,
         symmetry: str | None,
         symmetry_batchsize: int | None,
         symmetry_mode: SymmetryMode,
-        use_cpu_for_symmetry: bool,
     ) -> None:
         """Store symmetry settings and register the symmetry rotation matrices."""
         self.symmetry = symmetry
@@ -266,7 +369,6 @@ class Reconstructor(_BaseReconstructor):
         if symmetry is not None:
             sym_rot_matrices = get_rotation_matrices(symmetry)
             self.register_buffer("sym_rot_matrices", sym_rot_matrices, persistent=False)
-        self.use_cpu_for_symmetry = use_cpu_for_symmetry
 
     def _load_fsc_and_refs(
         self,
@@ -276,11 +378,9 @@ class Reconstructor(_BaseReconstructor):
     ) -> None:
         """Load fsc_ref/fsc_mask/cryosparc_ref from file paths, if given, and store them."""
         if isinstance(fsc_ref, (str, Path)):
-            fsc_ref = torch.as_tensor(mrcfile.read(str(fsc_ref)))
+            fsc_ref = read_mrc(fsc_ref)[0]
         if isinstance(fsc_mask, (str, Path)):
-            fsc_mask = torch.as_tensor(mrcfile.read(str(fsc_mask)))
-        if fsc_mask is None:
-            fsc_mask = 1
+            fsc_mask = read_mrc(fsc_mask)[0]
         if isinstance(fsc_mask, torch.Tensor):
             self.register_buffer("fsc_mask", fsc_mask)
         else:
@@ -288,7 +388,7 @@ class Reconstructor(_BaseReconstructor):
         self.fsc_ref = fsc_ref
 
         if isinstance(cryosparc_ref, (str, Path)):
-            cryosparc_ref = torch.as_tensor(mrcfile.read(str(cryosparc_ref)))
+            cryosparc_ref = read_mrc(cryosparc_ref)[0]
         self.cryosparc_ref = cryosparc_ref
 
     def _register_volume(self, V: torch.Tensor, lr: float | None) -> None:
@@ -414,7 +514,8 @@ class Reconstructor(_BaseReconstructor):
         if quaternions.ndim < 2:
             quaternions, shifts = quaternions.unsqueeze(0), shifts.unsqueeze(0)
         poses = Poses(quaternions, shifts, torch.arange(len(quaternions)))
-        waves = Specimen(self.V, self.voxel_size).scatter(
+        V = self.V if self.support is None else self.V * self.support
+        waves = Specimen(V, self.voxel_size).scatter(
             poses, voltage=self.voltage, **asdict(self.propagation)
         )
         bfactor = self.bfactor_per_particle
@@ -423,6 +524,8 @@ class Reconstructor(_BaseReconstructor):
             bfactor=None if bfactor is None else bfactor[idx],
             backend=self.optics.aberration_backend,
             lpp_params=self.optics.lpp_params,
+            phase_plate=self.optics.phase_plate,
+            phase_plate_cuton=self.optics.phase_plate_cuton,
         )
         anisomag = None if self.anisomag is None else self.anisomag[idx]
         return (
@@ -430,6 +533,11 @@ class Reconstructor(_BaseReconstructor):
             .detect(Exposure(self.dose_per_angstrom), noise=None, anisomag=anisomag)
             .array
         )
+
+    def _volume_cpu(self) -> torch.Tensor:
+        """The map the forward model sees (windowed under exact rotation), on the host."""
+        V = self.V.detach() if self.support is None else self.V.detach() * self.support
+        return V.cpu().float()
 
     def symmetrize(self) -> None:
         """Apply the configured point-group symmetry to the current volume in-place."""
@@ -514,23 +622,30 @@ class Reconstructor(_BaseReconstructor):
         worse (EMPIAR-10083: pooled held-out FRC 0.0389 against 0.0408 at
         8-4.5 A) although the reconstructed map came out the same.
 
-        Under multi-GPU (DDP), the *logged* norm/total loss is
-        gathered/averaged across ranks (see ``_gather_for_logging``) so it
-        reflects the true global-batch loss -- but the ``loss`` this method
-        returns (which feeds ``manual_backward``) stays the local, per-rank
-        value throughout; DDP synchronises gradients on its own.
+        The loss is a mean over particles and pixels, and the scale is fixed
+        per particle, so the loss of a batch is the mean of its chunks'
+        losses weighted by their sizes; `training_step` relies on that to
+        split a batch (``micro_batchsize``).
         """
         scale = self.scale[idx]  # (B,)
         level = self.dose_per_angstrom * self.voxel_size**2
         out = level + scale[:, None, None] * (out - level)
-        loss = mse_loss(out, images, torch.ones_like(scale))
+        return mse_loss(out, images)
+
+    def _log_loss(self, loss: torch.Tensor) -> torch.Tensor:
+        """
+        Record a batch's loss, summed across ranks under several devices
+        (see ``_gather_for_logging``), and return it; the loss the gradient
+        comes from stays the rank's share-weighted value, since `_step` sums
+        the gradients.
+        """
         # Kept on the device: a `.cpu()` here is a sync per step, and with
         # three of them the step ran 270 ms where the same work runs 160 ms
         # asynchronously. The lists are read once, when the epoch's metrics
         # are built.
-        self.log_norm_loss.append(self._gather_for_logging(loss).detach())
-        self.log_total_loss.append(self._gather_for_logging(loss).detach())
-        return loss
+        logged = self._gather_for_logging(loss).detach()
+        self.log_total_loss.append(logged)
+        return logged
 
     def _common_step(
         self, batch: tuple[torch.Tensor, torch.Tensor], batch_idx: int
@@ -551,16 +666,182 @@ class Reconstructor(_BaseReconstructor):
         batch : tuple of torch.Tensor
             (images, indices) from the dataloader.
         batch_idx : int
-            Batch index (unused, required by Lightning interface).
+            Batch index (unused).
 
         Returns
         -------
         torch.Tensor
-            Scalar loss for the current batch.
+            Scalar loss for the current batch, over every rank, detached.
+
+        Notes
+        -----
+        With ``micro_batchsize`` set, the batch is run in chunks of that
+        many particles, each backpropagated with its loss weighted by its
+        share of the batch, and the optimisers step once on the summed
+        gradient. The loss is a per-particle mean (see `_compute_loss`), so
+        the sum is the batch's loss and gradient. Under several devices each
+        rank holds a share of the global batch, and its chunks are weighted
+        by their share of the global batch, so the gradients summed across
+        ranks once, after the last chunk, are the global batch's: the step
+        one device takes, to float rounding.
         """
-        loss, _, _ = self._common_step(batch, batch_idx)
-        self._optimise(loss)
-        return loss
+        n = len(batch[1])
+        if n == 0:
+            return self._idle_step()
+        if self.micro_batchsize is None:
+            loss, _, _ = self._common_step(batch, batch_idx)
+            total = self._batch_total(n)
+            if total != n:
+                loss = loss * (n / total)
+            logged = self._log_loss(loss)
+            # The NUFFT adjoints of the backward (surface sampling, anisomag
+            # warp) at the converged solver's tolerance: on EMPIAR-13202 100 kV
+            # the 3D spreading was 66% of an Adam step's GPU time at 1e-6, and
+            # 1e-4 made the step 1.4x faster.
+            with nufft.adjoint_tolerance(ADJOINT_TOLERANCE):
+                self._optimise(loss)
+            return logged
+        loss = self._accumulate_with_retry(batch, batch_idx)
+        logged = self._log_loss(loss)
+        self._step()
+        return logged
+
+    def _accumulate_with_retry(
+        self, batch: tuple[torch.Tensor, torch.Tensor], batch_idx: int
+    ) -> torch.Tensor:
+        """
+        `_accumulate` the batch's gradient; under ``micro_batchsize="auto"``,
+        predict the chunk on the first step (`_predict_micro_batchsize`), and
+        halve it on an out-of-memory error and redo the batch.
+
+        The chunk size reached is kept for the steps that follow. The halving
+        is a fallback for PyTorch's allocation failures only: a failed
+        allocation inside cuFINUFFT leaves the CUDA context unusable, and the
+        redone batch fails too. PyTorch's cache, grown over many steps, must
+        therefore never crowd cuFINUFFT out, and the chunk taken is the
+        largest whose peak, grown by `CACHE_GROWTH`, still fits
+        (`BatchPrediction.steady_batchsize`), so the cache is never emptied.
+        Emptying it before every step instead, with the largest chunk that
+        fits once, was slower and held more memory: at a 300 box on an L40
+        the steady chunk took 1.10-1.14x less time per step under
+        multislice (11 particles against 17) and 1.18-1.29x under trilinear
+        Rytov (74 against 113 or 86), with 7-13 GiB lower peaks; a smaller
+        chunk runs more efficiently near the memory limit than a larger one
+        that must refill the cache. The cache is emptied before each step
+        only when even one particle could overfill it, and after any
+        halving. The NUFFT plans are kept: a step reuses the same few, and
+        rebuilding them doubled the step's time.
+        """
+        n = len(batch[1])
+        while True:
+            if self.micro_batchsize == "auto":
+                if self._auto_micro_batchsize is None:
+                    prediction = self._predict_micro_batchsize(batch, batch_idx)
+                    steady = prediction.steady_batchsize()
+                    if steady >= 1:
+                        self._auto_micro_batchsize = steady
+                        self._empty_cache_each_step = False
+                    else:
+                        self._auto_micro_batchsize = prediction.batchsize
+                        self._empty_cache_each_step = prediction.cache_may_overfill(
+                            min(prediction.batchsize, n)
+                        )
+                size = min(self._auto_micro_batchsize, n)
+                if self._empty_cache_each_step:
+                    torch.cuda.empty_cache()
+            else:
+                assert isinstance(self.micro_batchsize, int)
+                size = self.micro_batchsize
+            try:
+                return self._accumulate(
+                    batch, batch_idx, size, total=self._batch_total(n)
+                )
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
+                if (
+                    self.micro_batchsize != "auto"
+                    or not out_of_memory(error)
+                    or size == 1
+                ):
+                    raise
+            # Outside the `except`, so the failed chunk's graph, which the
+            # traceback holds, is already released.
+            self._auto_micro_batchsize = max(1, size // 2)
+            self._empty_cache_each_step = True
+            logger.info(
+                f"Out of memory: micro_batchsize now {self._auto_micro_batchsize}"
+            )
+            # The NUFFT plans hold device buffers of their own.
+            nufft.clear_plan_cache()
+            if batch[0].is_cuda:
+                torch.cuda.empty_cache()
+
+    def _predict_micro_batchsize(
+        self, batch: tuple[torch.Tensor, torch.Tensor], batch_idx: int
+    ) -> BatchPrediction:
+        """
+        The chunk size that fits in device memory, from probes of small chunks.
+
+        The probe accumulates a chunk's gradient while holding two map-sized
+        tensors for AdamW's moments, which its first step creates. On the CPU
+        the whole batch, unprobed.
+        """
+        images, idx = batch
+        n = len(idx)
+        if not self.V.is_cuda:
+            return BatchPrediction(n, 0.0, 0.0, 0.0, {})
+        held = 2 if self.lr is not None else 0
+
+        def work(b: int) -> None:
+            moments = [torch.empty_like(self.V) for _ in range(held)]
+            self._accumulate((images[:b], idx[:b]), batch_idx, b)
+            del moments
+
+        return predict_batchsize(work, self.V.device, n, label="micro_batchsize")
+
+    def _accumulate(
+        self,
+        batch: tuple[torch.Tensor, torch.Tensor],
+        batch_idx: int,
+        size: int,
+        total: int | None = None,
+    ) -> torch.Tensor:
+        """
+        Zero the gradients and accumulate the batch's in chunks of at most ``size``.
+
+        Parameters
+        ----------
+        batch : tuple of torch.Tensor
+            ``(images, indices)``: this rank's particles.
+        batch_idx : int
+            Batch index, passed through to `_common_step`.
+        size : int
+            Most particles per chunk.
+        total : int, optional
+            The particles the loss is a mean over: the global batch, of which
+            ``batch`` is this rank's share. Default ``len(batch)``.
+
+        Returns
+        -------
+        torch.Tensor
+            The batch's loss, detached: the chunks' losses weighted by size.
+        """
+        images, idx = batch
+        n = len(idx)
+        if total is None:
+            total = n
+        self._zero_grad()
+        losses = []
+        # Chunks equal to within one rather than full ones and a short last
+        # one, whose allocations do not fit the blocks PyTorch's cache holds
+        # for the others (see `ConvergedSolver._batches`).
+        k = -(-n // size)
+        for chunk in zip(images.tensor_split(k), idx.tensor_split(k), strict=True):
+            loss, _, _ = self._common_step(chunk, batch_idx)
+            weighted = loss * (len(chunk[1]) / total)
+            with nufft.adjoint_tolerance(ADJOINT_TOLERANCE):
+                self._backward(weighted)
+            losses.append(weighted.detach())
+        return torch.stack(losses).sum()
 
     def _metrics_path_suffix(self) -> str:
         """Filename suffix for saved volumes and figures, from the halfset label."""
@@ -569,7 +850,7 @@ class Reconstructor(_BaseReconstructor):
     def on_fit_start(self) -> None:
         """Create the run directory and record metadata in memory.
 
-        Rank-0-only under multi-GPU (DDP): every replica would otherwise
+        Rank-0-only under multi-GPU: every replica would otherwise
         race to create/write the same files. The hyperparameters here are not
         written to disk on their own -- ``results_summary()`` folds them into
         the single ``job.json`` a caller writes once this worker has exited
@@ -581,11 +862,10 @@ class Reconstructor(_BaseReconstructor):
         assert self._run_dir is not None
 
         saved_arrays: list[str] = []
-        for name in ("kmask",):
-            tensor = getattr(self, name, None)
-            if isinstance(tensor, torch.Tensor):
-                torch.save(tensor.detach().cpu(), self._run_dir / f"{name}.pt")
-                saved_arrays.append(name)
+        kmask = getattr(self, "kmask", None)
+        if isinstance(kmask, torch.Tensor):
+            torch.save(kmask.detach().cpu(), self._run_dir / "kmask.pt")
+            saved_arrays.append("kmask")
 
         self._extra_params.update(dict(self.hparams))
         if saved_arrays:
@@ -595,10 +875,10 @@ class Reconstructor(_BaseReconstructor):
     def on_fit_end(self) -> None:
         """Save the final reconstructed volume, FSC figure, and training metrics.
 
-        Rank-0-only under multi-GPU (DDP): ``self.V`` is already identical
-        across replicas at this point (kept in sync by DDP's gradient
-        all-reduce every step), so every rank would otherwise race to write
-        the same output files.
+        Rank-0-only under multi-GPU: ``self.V`` is already identical
+        across replicas at this point (kept in sync by the gradient
+        all-reduce in ``_optimise`` every step), so every rank would
+        otherwise race to write the same output files.
         """
         # Build metrics first (before v is computed, so they capture all
         # epochs). write=False: kept in memory for results_summary() rather
@@ -607,7 +887,7 @@ class Reconstructor(_BaseReconstructor):
             include_loss_std=True, include_lr_min=True, write=False
         )
 
-        if self._run_dir is None or not self.trainer.is_global_zero:
+        if self._run_dir is None or not self.is_global_zero:
             return
         suffix = self._metrics_path_suffix()
         v = self._volume_cpu()
@@ -615,28 +895,20 @@ class Reconstructor(_BaseReconstructor):
         self._save_volume(v, volume_path)
         logger.info(f"Saved final volume → {volume_path}")
 
-        if self.fsc_ref is not None:
-            self._save_fsc_figure(
-                v, suffix, self._run_dir / f"fsc{suffix}.png", label=f"final{suffix}"
-            )
+        self._map_to_model_fsc(v, self._run_dir / f"fsc{suffix}.png", f"final{suffix}")
 
     def on_train_epoch_end(self) -> None:
         """Enforce symmetry, save per-epoch volume, plot3d preview, and FSC.
 
-        Symmetrisation runs on every rank under multi-GPU (DDP) -- it mutates
+        Symmetrisation runs on every rank under multi-GPU -- it mutates
         each replica's local ``V.data`` in place, and skipping it on
         non-zero ranks would desync the replicas for the next epoch. Only
         the file-writing tail below is rank-0-only.
         """
         if self.symmetry is not None:
-            self.V.data = apply_symmetry(
-                self.V.data,
-                self.sym_rot_matrices,
-                batchsize=self.symmetry_batchsize,
-                method=self.symmetry_mode,
-            )
+            self.symmetrize()
 
-        if self._run_dir is None or not self.trainer.is_global_zero:
+        if self._run_dir is None or not self.is_global_zero:
             return
 
         epoch = self.current_epoch + 1
@@ -645,14 +917,12 @@ class Reconstructor(_BaseReconstructor):
         self._save_volume(v, self._run_dir / "epochs" / f"{epoch:03d}{suffix}.mrc")
 
         self._save_plot3d(v, suffix=suffix, epoch=epoch)
-        if self.fsc_ref is not None:
-            self._save_fsc_figure(
-                v,
-                suffix,
-                self._run_dir / "epochs" / f"fsc_{epoch:03d}{suffix}.png",
-                label=f"epoch {epoch}{suffix}",
-            )
-        self._record_map_to_model_resolutions(v, epoch)
+        self._map_to_model_fsc(
+            v,
+            self._run_dir / "epochs" / f"fsc_{epoch:03d}{suffix}.png",
+            f"epoch {epoch}{suffix}",
+            epoch=epoch,
+        )
         self._record_halfmap_resolutions(epoch)
 
     def results_summary(self) -> dict[str, Any]:
@@ -701,10 +971,8 @@ class Reconstructor(_BaseReconstructor):
         """
         ``fsc_mask`` as a tensor, when it is one and matches ``volume``'s shape.
 
-        Two ways there is no usable mask, neither of them an error.
-        `_load_fsc_and_refs` substitutes the scalar ``1`` for an omitted mask
-        so the loss-weighting path can multiply unconditionally -- that is not
-        a mask to report a masked resolution against. And a ``test_run`` bins
+        Two ways there is no usable mask, neither of them an error: none was
+        given (or a scalar was, which masks nothing), or a ``test_run`` bins
         the volume (``bin_factor``) without binning the mask, so the shapes
         genuinely disagree; a sanity-check run must not die computing a
         diagnostic, which is the whole point of running one first.
@@ -726,52 +994,68 @@ class Reconstructor(_BaseReconstructor):
             return None
         return mask
 
-    def _record_map_to_model_resolutions(self, v: torch.Tensor, epoch: int) -> None:
+    def _map_to_model_fsc(
+        self, v: torch.Tensor, path: Path, label: str, epoch: int | None = None
+    ) -> None:
         """
-        Record this epoch's map-to-model resolution, masked and unmasked.
+        Draw `v`'s map-to-model FSC and, given an `epoch`, record its resolutions.
 
-        Skipped entirely without ``fsc_ref`` -- map-to-model is a comparison
-        against a known reference, so with no reference there is nothing to
-        report. The masked entry is additionally skipped without ``fsc_mask``.
-        Neither is an error: a run with no reference maps is a perfectly
-        ordinary run, it just has no map-to-model resolution to log.
+        One curve serves the figure and both recorded resolutions, masked and
+        unmasked; the CryoSPARC map's curve, when there is one, is computed
+        on first use and drawn beside it. Skipped entirely without
+        ``fsc_ref`` -- map-to-model is a comparison against a known
+        reference, so with no reference there is nothing to report -- and
+        when ``fsc_ref``'s shape differs from `v`'s, which is what a
+        ``test_run``'s binned volume gives. The masked curve is skipped
+        without a usable ``fsc_mask``. None of these is an error, and a
+        failure here only logs a warning: a diagnostic must not end a run.
 
         Parameters
         ----------
         v : torch.Tensor
-            This epoch's volume, shape ``(Z, Y, X)``.
-        epoch : int
-            One-based epoch number just completed.
+            The volume, shape ``(Z, Y, X)``.
+        path : Path
+            Where the figure goes.
+        label : str
+            `v`'s legend label.
+        epoch : int, optional
+            One-based epoch number just completed; None records nothing.
         """
         if self._run_dir is None or self.fsc_ref is None:
             return
         if tuple(self.fsc_ref.shape) != tuple(v.shape):
-            # Same binning mismatch _mask_for guards against: a test_run's
-            # volume is smaller than the reference it was given.
             return
-
         mask = self._mask_for(v)
-        record: dict[str, Any] = {"epoch": epoch, "halfset": self._halfset_label}
         try:
-            record["resolution_map_to_model"] = resolution_between(
-                v, self.fsc_ref, self.voxel_size, MAP_TO_MODEL_FSC_THRESHOLD
+            curve = fsc_curve(
+                v, self.fsc_ref, self.voxel_size, MAP_TO_MODEL_FSC_THRESHOLD, mask
             )
-            record["resolution_map_to_model_masked"] = (
-                resolution_between(
-                    v,
-                    self.fsc_ref,
-                    self.voxel_size,
-                    MAP_TO_MODEL_FSC_THRESHOLD,
-                    mask=mask,
-                )
-                if mask is not None
-                else None
-            )
-        except Exception as exc:
-            logger.warning(f"map-to-model resolution skipped: {exc}")
+            curves, labels = [curve], [label]
+            if self.cryosparc_ref is not None:
+                if self._cryosparc_curve is None:
+                    self._cryosparc_curve = fsc_curve(
+                        self.cryosparc_ref,
+                        self.fsc_ref,
+                        self.voxel_size,
+                        MAP_TO_MODEL_FSC_THRESHOLD,
+                        mask,
+                    )
+                curves.append(self._cryosparc_curve)
+                labels.append("CryoSPARC")
+        # A diagnostic FSC must never fail the run.
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"map-to-model FSC skipped: {exc}")
             return
-
-        self._epoch_resolutions.append(record)
+        save_fsc_figure(path, curves, labels, self.voxel_size)
+        if epoch is not None:
+            self._epoch_resolutions.append(
+                {
+                    "epoch": epoch,
+                    "halfset": self._halfset_label,
+                    "resolution_map_to_model": curve.resolution,
+                    "resolution_map_to_model_masked": curve.resolution_masked,
+                }
+            )
 
     def _record_halfmap_resolutions(self, epoch: int) -> None:
         """
@@ -815,8 +1099,8 @@ class Reconstructor(_BaseReconstructor):
 
         try:
             own_path = epochs_dir / f"{epoch:03d}_{self._halfset_label}.mrc"
-            own = torch.as_tensor(mrcfile.read(str(own_path)).copy())
-            sib = torch.as_tensor(mrcfile.read(str(sibling_path)).copy())
+            own, _ = read_mrc(own_path)
+            sib, _ = read_mrc(sibling_path)
             # Keep A first regardless of which worker got here second. The FSC
             # is symmetric, so this is for the figure's labelling, not the number.
             volume_a, volume_b = (
@@ -824,35 +1108,16 @@ class Reconstructor(_BaseReconstructor):
             )
             # save_halfmap_fsc_figure swallows its own errors and returns None,
             # which would otherwise leave the empty claim file standing.
-            if (
-                save_halfmap_fsc_figure(
-                    figure_path,
-                    volume_a,
-                    volume_b,
-                    self.voxel_size,
-                    fsc_mask=self.fsc_mask,
-                )
-                is None
-            ):
+            curve = save_halfmap_fsc_figure(
+                figure_path,
+                volume_a,
+                volume_b,
+                self.voxel_size,
+                fsc_mask=self._mask_for(volume_a),
+            )
+            if curve is None:
                 raise RuntimeError("half-map FSC figure could not be produced")
-            # Computed rather than taken from the figure: plot_halfmap_fsc
-            # returns the unmasked resolution even when it draws a masked
-            # curve, so the masked number has to come from its own call.
-            mask = self._mask_for(volume_a)
-            resolution = resolution_between(
-                volume_a, volume_b, self.voxel_size, HALFMAP_FSC_THRESHOLD
-            )
-            masked = (
-                resolution_between(
-                    volume_a,
-                    volume_b,
-                    self.voxel_size,
-                    HALFMAP_FSC_THRESHOLD,
-                    mask=mask,
-                )
-                if mask is not None
-                else None
-            )
+            resolution, masked = curve.resolution, curve.resolution_masked
             self._epoch_resolutions.append(
                 {
                     "epoch": epoch,
@@ -865,7 +1130,7 @@ class Reconstructor(_BaseReconstructor):
                 f"Epoch {epoch} gold-standard resolution: {resolution}"
                 + (f"  (masked {masked})" if masked is not None else "")
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             # A diagnostic must never take the run down with it -- the same
             # rule save_fsc_figure follows. Drop the claim so the empty record
             # isn't mistaken for a computed one.
@@ -880,30 +1145,4 @@ class Reconstructor(_BaseReconstructor):
             self._run_dir / "epochs" / f"volume_{epoch:03d}{suffix}.png",
             v,
             title=f"Epoch {epoch}{suffix}",
-        )
-
-    def _save_fsc_figure(
-        self,
-        v: torch.Tensor,
-        suffix: str,
-        path: Path,
-        label: str,
-    ) -> None:
-        """Compute and save an FSC figure with optional CryoSPARC reference. Silently skips on failure."""
-        assert self.fsc_ref is not None, (
-            "_save_fsc_figure requires self.fsc_ref to be set"
-        )
-        cryosparc_ref = (
-            self.cryosparc_ref
-            if self.cryosparc_ref is not None and self.fsc_ref is not None
-            else None
-        )
-        save_fsc_figure(
-            path,
-            v,
-            self.fsc_ref,
-            self.voxel_size,
-            label,
-            fsc_mask=self.fsc_mask,
-            cryosparc_ref=cryosparc_ref,
         )

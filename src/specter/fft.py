@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Sequence
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy.fft import next_fast_len
@@ -502,20 +503,66 @@ def _centered(
     return arr[tuple(myslice)]
 
 
+def frequency_shells(
+    n: int, device: torch.device | str = "cpu"
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Radius, shell index and Hermitian weight of every half-spectrum voxel.
+
+    Parameters
+    ----------
+    n : int
+        Box size of a cubic volume.
+    device : torch.device or str
+        Device of the returned grids.
+
+    Returns
+    -------
+    radius : torch.Tensor
+        ``|k|`` in voxels of the Fourier grid, shape ``(n, n, n // 2 + 1)``.
+    shell : torch.Tensor
+        ``round(radius)``, clamped to ``n // 2``, as int64: the cube's corners
+        count towards the Nyquist shell.
+    weight : torch.Tensor
+        2 for the columns the half spectrum stands in for twice, else 1, so
+        a weighted sum over it is the sum over the full spectrum.
+    """
+    fz = torch.fft.fftfreq(n, device=device)
+    fx = torch.fft.rfftfreq(n, device=device)
+    radius = (
+        torch.sqrt(
+            fx[None, None] ** 2 + fz[None, :, None] ** 2 + fz[:, None, None] ** 2
+        )
+        * n
+    )
+    shell = torch.round(radius).long().clamp(max=n // 2)
+    weight = torch.full_like(radius, 2.0)
+    weight[..., 0] = 1.0
+    if n % 2 == 0:
+        weight[..., -1] = 1.0
+    return radius, shell, weight
+
+
+def _shell_sum(
+    x: torch.Tensor, shell: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    n_shells = int(shell.max()) + 1
+    out = torch.zeros(n_shells, device=x.device, dtype=x.dtype)
+    return out.index_add_(0, shell.flatten(), (x * weight).flatten())
+
+
 def fourier_shell_correlation(
     volume1: torch.Tensor,
     volume2: torch.Tensor,
     pixel_size: float = 1.0,
-    res_cutoff: float | None = None,
-    randomise_phases_beyond: float | None = None,
-    return_real: bool = True,
+    mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Compute the Fourier Shell Correlation (FSC) between two 3D volumes.
 
     The FSC of Harauz & van Heel (1986) [1]_: the normalised cross-correlation
     of the two volumes' Fourier coefficients over each shell of constant
-    spatial frequency.
+    spatial frequency, one shell per Fourier voxel (`frequency_shells`).
 
     Parameters
     ----------
@@ -523,26 +570,16 @@ def fourier_shell_correlation(
         Real-space 3D volumes of shape (N, N, N).
     pixel_size : float, optional
         Pixel size in Å (or consistent units). Default is 1.
-    res_cutoff : float | None, optional
-        High-resolution cutoff. Frequencies beyond 1/res_cutoff are zeroed.
-    randomise_phases_beyond : float | None, optional
-        Resolution limit beyond which phases are randomised, for
-        phase-randomisation FSC (gold-standard artefact validation; Chen et
-        al. 2013 [2]_).
-    return_real : bool, optional
-        If True (default), return real-part FSC (standard definition).
-        If False, return the magnitude of the complex cross-correlation per shell.
+    mask : torch.Tensor, optional
+        Multiplied into both volumes first, moved to their device.
 
     Returns
     -------
     k : torch.Tensor
-        Spatial frequency axis (units: 1/pixelsize). Shells run out to the
-        *corners* of the Fourier cube, so the axis extends past Nyquist by a
-        factor of sqrt(3); those trailing shells are sampled from the corner
-        directions alone. Pass ``k_max=1/(2*pixel_size)`` to `plots.fsc_resolution`
-        to keep a crossing in that aliased tail out of a reported resolution.
+        Spatial frequency of each shell (units: 1/pixelsize), from 0 to
+        Nyquist; the corners of the Fourier cube count towards the last shell.
     fsc : torch.Tensor
-        FSC curve, one value per Fourier shell.
+        FSC curve, one value per shell, ``N // 2 + 1`` values.
 
     Raises
     ------
@@ -556,16 +593,7 @@ def fourier_shell_correlation(
     ----------
     .. [1] Harauz, G., & van Heel, M. (1986). Exact filters for general
        geometry three dimensional reconstruction. *Optik*, 73, 146–156.
-    .. [2] Chen, S., McMullan, G., Faruqi, A. R., Murshudov, G. N., Short,
-       J. M., Scheres, S. H. W., & Henderson, R. (2013). High-resolution noise
-       substitution to measure overfitting and validate resolution in 3D
-       structure determination by single particle electron cryomicroscopy.
-       *Ultramicroscopy*, 135, 24–35.
-       https://doi.org/10.1016/j.ultramic.2013.06.004
     """
-    # Lazy import to avoid circular dependency (arrays imports fft)
-    from .arrays import radial_profile_3d
-
     if volume1.shape != volume2.shape:
         raise ValueError(
             f"Volumes must have the same shape, got {tuple(volume1.shape)} "
@@ -576,62 +604,55 @@ def fourier_shell_correlation(
             "fourier_shell_correlation requires cubic (N, N, N) volumes, got "
             f"{tuple(volume1.shape)}."
         )
+    if mask is not None:
+        mask = mask.to(volume1.device)
+        volume1, volume2 = volume1 * mask, volume2 * mask
 
     n = volume1.shape[0]
-    device = volume1.device
-
-    volume1_f = fft3(volume1, shift=True)
-    volume2_f = fft3(volume2, shift=True)
-
-    # Apply resolution cutoff and/or phase randomisation if requested.
-    # k-grid is fftshifted to match the shifted FFT output (DC at center).
-    if res_cutoff is not None or randomise_phases_beyond is not None:
-        kx = torch.fft.fftshift(torch.fft.fftfreq(n, pixel_size, device=device))
-        kxx, kyy, kzz = torch.meshgrid(kx, kx, kx, indexing="ij")
-        k_mag = torch.sqrt(kxx**2 + kyy**2 + kzz**2)
-
-        if res_cutoff is not None:
-            mask = k_mag > (1.0 / res_cutoff)
-            volume1_f = volume1_f.clone()
-            volume2_f = volume2_f.clone()
-            volume1_f[mask] = 0.0
-            volume2_f[mask] = 0.0
-
-        if randomise_phases_beyond is not None:
-            rand_mask = k_mag > (1.0 / randomise_phases_beyond)
-            rand_phase1 = torch.rand(n, n, n, device=device) * (2 * torch.pi)
-            rand_phase2 = torch.rand(n, n, n, device=device) * (2 * torch.pi)
-            phase1 = torch.angle(volume1_f)
-            phase2 = torch.angle(volume2_f)
-            phase1[rand_mask] = rand_phase1[rand_mask]
-            phase2[rand_mask] = rand_phase2[rand_mask]
-            volume1_f = volume1_f.abs() * torch.exp(1j * phase1)
-            volume2_f = volume2_f.abs() * torch.exp(1j * phase2)
-
-    # Cross-spectrum F1 * conj(F2) and power spectra.
-    cross = volume1_f * volume2_f.conj()
-    norm1 = volume1_f.real**2 + volume1_f.imag**2  # |F1|^2, avoids sqrt in .abs()
-    norm2 = volume2_f.real**2 + volume2_f.imag**2
-
-    # Radial averages — DC is at (n//2, n//2, n//2), matching the default center.
-    cross_r = radial_profile_3d(cross.real)
-    norm1_r = radial_profile_3d(norm1)
-    norm2_r = radial_profile_3d(norm2)
-
-    if return_real:
-        num = cross_r
-    else:
-        cross_i = radial_profile_3d(cross.imag)
-        num = torch.sqrt(cross_r**2 + cross_i**2)
-
-    denom = torch.sqrt(norm1_r * norm2_r).clamp(min=1e-10)
-    fsc = num / denom
-
-    # Frequency axis: shell index × frequency spacing (1 / (N * pixel_size))
-    dk = 1.0 / (n * float(pixel_size))
-    k = torch.arange(len(fsc), device=device) * dk
-
+    _, shell, weight = frequency_shells(n, volume1.device)
+    f1, f2 = torch.fft.rfftn(volume1), torch.fft.rfftn(volume2)
+    num = _shell_sum((f1 * f2.conj()).real, shell, weight)
+    den = torch.sqrt(
+        _shell_sum(f1.abs() ** 2, shell, weight)
+        * _shell_sum(f2.abs() ** 2, shell, weight)
+    )
+    fsc = num / den.clamp(min=torch.finfo(den.dtype).tiny)
+    k = torch.arange(len(fsc), device=fsc.device) / (n * float(pixel_size))
     return k, fsc
+
+
+def fsc_crossing(fsc: np.ndarray | torch.Tensor, threshold: float = 0.143) -> float:
+    """
+    The shell, interpolated, where an FSC first falls below `threshold`.
+
+    The *first* crossing, as RELION and CryoSPARC report it: a masked FSC
+    can rise again toward Nyquist when both maps share the mask, and reading
+    the last crossing would report that artefact as resolution. A crossing
+    is a shell at or above `threshold` followed by one below it, so a curve
+    that starts below, as a map-to-model FSC does at the shells the data
+    leave undetermined (the map's mean), is read where it falls after rising.
+
+    Parameters
+    ----------
+    fsc : array_like
+        FSC per shell.
+    threshold : float
+        Crossing level.
+
+    Returns
+    -------
+    float
+        Shell index (Fourier voxels); the last shell when it never falls
+        below after reaching `threshold`, and 0 when it never reaches it.
+    """
+    # In the curve's own precision: the solver's mask search compares
+    # crossings computed this way, and float64 would move them in the last bits.
+    f = fsc.detach().cpu().numpy() if isinstance(fsc, torch.Tensor) else np.asarray(fsc)
+    crossed = np.nonzero((f[:-1] >= threshold) & (f[1:] < threshold))[0]
+    if len(crossed) == 0:
+        return float(len(f) - 1) if bool((f >= threshold).any()) else 0.0
+    i = int(crossed[0]) + 1
+    return float((i - 1) + (f[i - 1] - threshold) / (f[i - 1] - f[i]))
 
 
 def _apply_conv_mode(

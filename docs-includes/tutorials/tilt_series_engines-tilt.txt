@@ -1,0 +1,4 @@
+by hand: (21, 256, 256); largest difference 0.0e+00
+ +0°:  80 slices,  320 Å; defocus shift  -160 Å
++30°: 422 slices, 1688 Å; defocus shift  -844 Å
++60°: 650 slices, 2600 Å; defocus shift -1300 Å

@@ -23,9 +23,11 @@ from specter.config import (
     IceCacheConfig,
     MicrographConfig,
     ParticleStackConfig,
+    PotentialConfig,
     ReconstructionConfig,
     TiltSeriesConfig,
     TomogramConfig,
+    TomogramReconstructionConfig,
 )
 
 CONFIG_COMMANDS = [
@@ -34,7 +36,9 @@ CONFIG_COMMANDS = [
     ("simulate", "tiltseries"),
     ("build", "tomogram"),
     ("build", "ice"),
+    ("build", "potential"),
     ("reconstruct", "particle"),
+    ("reconstruct", "tomogram"),
 ]
 
 
@@ -62,7 +66,9 @@ def test_config_option_has_no_path_default(path: tuple[str, ...]) -> None:
         TiltSeriesConfig,
         TomogramConfig,
         IceCacheConfig,
+        PotentialConfig,
         ReconstructionConfig,
+        TomogramReconstructionConfig,
     ],
     ids=lambda c: c.__name__,
 )

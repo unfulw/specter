@@ -71,6 +71,11 @@ PadMode = Literal["constant", "reflect", "replicate", "circular"]
 #: Aberration image-formation model: ``|CTF(psi)|^2`` or the linearised CTF.
 AberrationModel = Literal["nonlinear", "linear"]
 
+#: Phase-plate model. ``"ideal"`` shifts every frequency but DC by the image's
+#: phase shift; ``"volta"`` passes frequencies below a Gaussian cut-on
+#: unshifted; ``"laser"`` is the laser phase plate's own profile (``lpp_params``).
+PhasePlate = Literal["ideal", "volta", "laser"]
+
 #: How the imaginary part of the potential is obtained. ``"alpha"`` scales the
 #: real potential by a fitted amplitude-contrast ratio; ``"inelastic_mfp"``
 #: derives it per material from a measured inelastic mean free path. See
@@ -88,14 +93,16 @@ DoseEnvelopeTarget = Literal["transfer_function", "specimen"]
 #: over the focal spread, or as an envelope on the transfer function.
 TemporalCoherence = Literal["integrated", "envelope"]
 
-#: Whether a volume is rotated in real or Fourier space.
-RotateMode = Literal["real", "fourier"]
+#: How a volume is rotated: trilinear in real or Fourier space, or exactly,
+#: through its own transform at rotated frequencies (a NUFFT).
+RotateMode = Literal["real", "fourier", "exact"]
 
 #: How a pose is applied to a volume before it is scattered: rotate the volume
-#: (trilinear in real or Fourier space), or sample its transform on the posed
-#: Ewald surface with no interpolation (`specter.scattering.surface_slice_sum`;
-#: single-scatter models and an undressed template only).
-PoseMode = Literal["real", "fourier", "surface"]
+#: (trilinear in real or Fourier space, or exactly through a NUFFT), or sample
+#: its transform on the posed Ewald surface with no interpolation
+#: (`specter.scattering.surface_slice_sum`; single-scatter models and an
+#: undressed template only).
+PoseMode = Literal["real", "fourier", "exact", "surface"]
 
 #: How a point group is averaged: exactly through the volume's own transform
 #: (`specter.symmetries.symmetrize_exact`), or by rotating the volume with
@@ -111,8 +118,14 @@ GridConvention = Literal["relion", "torch"]
 #: ``torch.nn.functional.grid_sample`` padding modes.
 GridSamplePadding = Literal["zeros", "border", "reflection"]
 
+#: How a volume is interpolated between voxels: trilinearly, or with a cubic
+#: B-spline through its coefficients (:mod:`specter.rotations._cubic`).
+Interpolation = Literal["linear", "cubic"]
+
+#: Organelle kind a membrane is built as, see :mod:`specter.specimen.membrane`.
+MembraneKind = Literal["vesicle", "tubules", "cisterna", "mitochondrion"]
+
 #: Organic membrane shape generator, see :mod:`specter.specimen.membrane`.
-ShapeBackend = Literal["spherical_harmonics", "swept_spline"]
 
 #: Which edge of the frame a carbon-film hole is placed against.
 CarbonEdgeSide = Literal["random", "left", "right", "top", "bottom"]
@@ -120,13 +133,19 @@ CarbonEdgeSide = Literal["random", "left", "right", "top", "bottom"]
 #: Axis a tilt series is tilted about.
 TiltAxis = Literal["x", "y"]
 
+#: Shape of a specimen's beam-induced bending (`settings.Deformation`): a
+#: film over a support hole, clamped at the rim, a smooth random deflection, or
+#: none.
+DeformationModel = Literal["dome", "random", "none"]
+
 #: What an observed image's values mean, for a reconstruction: electron
 #: counts per pixel, or a stack normalised to zero mean and unit variance (a
 #: CryoSPARC/RELION particle stack) that is converted back to counts from the
 #: dose.
 ImageUnits = Literal["normalized", "counts"]
 
-#: Learning-rate scheduler for a reconstruction, by ``torch.optim`` name.
+#: Learning-rate scheduler for a reconstruction, by ``torch.optim`` name;
+#: ``"MultiplicativeLR"`` builds an ``ExponentialLR`` with gamma 0.9999.
 Scheduler = Literal[
     "LambdaLR", "OneCycleLR", "CosineAnnealingWarmRestarts", "MultiplicativeLR"
 ]
@@ -140,12 +159,14 @@ __all__ = [
     "ConvBackend",
     "ConvBoundary",
     "ConvMode",
+    "DeformationModel",
     "DetectorModel",
     "EwaldSphereSign",
     "GridConvention",
     "GridOrigin",
     "GridSamplePadding",
     "ImageUnits",
+    "Interpolation",
     "IceModel",
     "IceOptimizer",
     "KernelParameterization",
@@ -158,6 +179,6 @@ __all__ = [
     "ScatteringFactors",
     "ScatteringModel",
     "Scheduler",
-    "ShapeBackend",
+    "MembraneKind",
     "TiltAxis",
 ]

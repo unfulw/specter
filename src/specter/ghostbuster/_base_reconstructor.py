@@ -1,20 +1,21 @@
 """
-`_BaseReconstructor`: the Lightning scaffolding `Reconstructor` and
+`_BaseReconstructor`: the training scaffolding `Reconstructor` and
 `TomogramReconstructor` share -- optimiser and scheduler construction, the
 manual optimisation step, k-space masking after each update, run-directory
-handling and metrics logging.
+handling and metrics logging. The loop driving it is `_training.fit`.
 """
 
 from __future__ import annotations
 
 from specter import logger
 
+import inspect
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Callable, Sequence
 
-import lightning as L
 import torch
+import torch.distributed as dist
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LRScheduler, ReduceLROnPlateau
 
@@ -25,15 +26,17 @@ from ._helpers import (
     _kmask_half_spectrum,
     _log_current_lr,
 )
-from ._io import save_volume_mrc
+from ._training import TrainingState, all_reduce_sum
+from .._device_module import DeviceModule
+from ..io import write_mrc
 from specter.options import Scheduler
 
 # ---------------------------------------------------------------------------
-# Shared LightningModule scaffolding for Reconstructor and TomogramReconstructor
+# Shared scaffolding for Reconstructor and TomogramReconstructor
 # ---------------------------------------------------------------------------
 
 
-class _BaseReconstructor(L.LightningModule):
+class _BaseReconstructor(DeviceModule):
     """
     Shared optimisation-loop scaffolding for volume-reconstruction modules.
 
@@ -58,13 +61,55 @@ class _BaseReconstructor(L.LightningModule):
     _run_dir: Path | None
     log_lrs: list[float]
     log_total_loss: list[torch.Tensor]
-    log_norm_loss: list[torch.Tensor]
+    hparams: dict[str, Any]
+    #: The fit in progress or last run, set by `_training.fit`; None before.
+    _training: TrainingState | None = None
+
+    def _save_hyperparameters(
+        self,
+        init: Callable[..., None],
+        init_locals: dict[str, Any],
+        ignore: Sequence[str],
+    ) -> None:
+        """
+        Record ``init``'s arguments, as passed, in ``self.hparams``.
+
+        Parameters
+        ----------
+        init : callable
+            The ``__init__`` calling this, whose signature names the arguments.
+        init_locals : dict
+            That call's ``locals()``.
+        ignore : sequence of str
+            Arguments left out (tensors and paths that are saved otherwise).
+        """
+        self.hparams = {
+            name: init_locals[name]
+            for name, p in inspect.signature(init).parameters.items()
+            if name != "self"
+            and name not in ignore
+            and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+        }
+
+    @property
+    def current_epoch(self) -> int:
+        """The epoch being trained, from 0; 0 outside a fit."""
+        return self._training.epoch if self._training is not None else 0
+
+    @property
+    def global_step(self) -> int:
+        """Optimiser steps taken, one per optimiser per batch; 0 outside a fit."""
+        return self._training.global_step if self._training is not None else 0
+
+    @property
+    def is_global_zero(self) -> bool:
+        """Whether this process is rank 0 (or the only one): the one that writes."""
+        return self._training is None or self._training.rank == 0
 
     def _init_loss_logs(self) -> None:
         """Start the per-step loss and learning-rate histories."""
         self.log_lrs = []
         self.log_total_loss = []
-        self.log_norm_loss = []
 
     def _volume_optimizer(
         self,
@@ -74,9 +119,10 @@ class _BaseReconstructor(L.LightningModule):
         `configure_optimizers` returns; both empty when ``lr`` is None.
 
         Not ``fused=True``: it is ~8 ms faster per step on a 512^3 volume,
-        but Lightning's 16-mixed plugin hands it grads it rejects ("params,
-        grads, exp_avgs, and exp_avg_sqs must have same dtype, device, and
-        layout").
+        but Lightning's 16-mixed plugin, which this loop's ``GradScaler``
+        replaced, handed it grads it rejected ("params, grads, exp_avgs, and
+        exp_avg_sqs must have same dtype, device, and layout"); not
+        re-measured since.
         """
         if self.lr is None:
             return [], []
@@ -91,36 +137,127 @@ class _BaseReconstructor(L.LightningModule):
         )
         return [optimizer], [lr_scheduler]
 
+    def _batch_total(self, n_local: int) -> int:
+        """
+        Particles in the step's whole batch, of which this rank holds `n_local`.
+
+        `n_local` itself on one device. Under several ranks, the global batch
+        the loop split (`TrainingState.global_batch_size`): a rank's loss,
+        a mean over its share, is weighted by ``n_local / total`` so that the
+        ranks' summed gradients are the global batch's mean.
+        """
+        state = self._training
+        if state is None or state.world_size <= 1:
+            return n_local
+        return state.global_batch_size
+
+    def _idle_step(self) -> torch.Tensor:
+        """
+        The step of a rank whose share of the batch is empty.
+
+        It contributes no gradient and no loss but joins the step's
+        collectives, which every rank must, and steps its optimisers on the
+        summed gradient as the others do. Returns the batch's logged loss.
+        """
+        state = self._training
+        assert state is not None, "_idle_step runs inside `_training.fit`"
+        self._zero_grad()
+        zero = torch.zeros((), device=self.V.device)
+        if state.scaler is not None:
+            # The scaler sets its scale on its first `scale`; a rank whose
+            # first share is empty would otherwise reach `step` without one.
+            state.scaler.scale(zero)
+        logged = self._gather_for_logging(zero)
+        self.log_total_loss.append(logged)
+        self._step()
+        return logged
+
     def _optimise(self, loss: torch.Tensor) -> None:
         """
         One manual optimisation step on ``loss``: zero every optimiser,
-        backpropagate, step them all, step the schedulers, and log the
-        loss to the progress bar.
+        backpropagate (scaled under ``"16-mixed"``), sum the gradients
+        across ranks, step every optimiser, then the schedulers.
+
+        The scaler is updated after each optimiser's step and ``global_step``
+        advances once per optimiser, as under Lightning's manual optimisation.
+        `_zero_grad`, `_backward` and `_step` are its three parts, for a
+        caller that accumulates the gradient of several backwards first.
         """
-        opts = self._optimizers_list()
-        for opt in opts:
+        self._zero_grad()
+        self._backward(loss)
+        self._step()
+
+    def _zero_grad(self) -> None:
+        """Zero the gradients of every optimiser's parameters."""
+        state = self._training
+        assert state is not None, "_zero_grad runs inside `_training.fit`"
+        for opt in state.optimizers:
             opt.zero_grad()
-        self.manual_backward(loss)
-        for opt in opts:
-            opt.step()
+
+    def _backward(self, loss: torch.Tensor) -> None:
+        """
+        Add ``loss``'s gradient to the parameters' (scaled under ``"16-mixed"``).
+
+        Every backward of one step goes through the same scaler, whose scale
+        changes only in `_step`, so the accumulated gradient unscales as one.
+        """
+        state = self._training
+        assert state is not None, "_backward runs inside `_training.fit`"
+        (state.scaler.scale(loss) if state.scaler is not None else loss).backward()
+
+    def _step(self) -> None:
+        """
+        Sum the accumulated gradients across ranks, step every optimiser
+        (updating the scaler after each), then the schedulers.
+        """
+        state = self._training
+        assert state is not None, "_step runs inside `_training.fit`"
+        if state.world_size > 1:
+            self._sum_gradients()
+        for opt in state.optimizers:
+            if state.scaler is not None:
+                state.scaler.step(opt)
+                state.scaler.update()
+            else:
+                opt.step()
+            state.global_step += 1
         self._step_schedulers()
-        self.log_dict(
-            {"train_loss": loss},
-            on_step=True,
-            on_epoch=True,
-            prog_bar=True,
-            logger=False,
+
+    def _sum_gradients(self) -> None:
+        """
+        Sum every trainable parameter's gradient across the ranks, in place.
+
+        Each rank's loss is weighted by its share of the global batch
+        (`_batch_total`), so the sum is the global batch's gradient. Every
+        rank must reduce the same tensors in the same order, but a rank
+        whose share was empty has no gradient at all; it reduces zeros. A
+        parameter no rank has a gradient for keeps none, as on one device,
+        where the optimiser then skips it rather than stepping on a zero.
+        Under ``"16-mixed"`` the gradients are scaled by the same factor on
+        every rank, so the scaler's overflow check on the sum is one
+        decision for all of them.
+        """
+        params = [p for p in self.parameters() if p.requires_grad]
+        present = torch.tensor(
+            [float(p.grad is not None) for p in params], device=self.V.device
         )
+        dist.all_reduce(present)
+        for p, count in zip(params, present.tolist(), strict=True):
+            if count == 0:
+                continue
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+            dist.all_reduce(p.grad)
 
     def _make_run_dir(self) -> bool:
         """
         Create ``run_dir`` and its ``epochs/`` folder if this rank writes.
 
         Returns False when there is no run directory or this is not the
-        global-zero rank: under multi-GPU (DDP) every replica would
+        global-zero rank: under multi-GPU every replica would
         otherwise race to create and write the same files.
         """
-        if self._run_dir is None or not self.trainer.is_global_zero:
+        if self._run_dir is None or not self.is_global_zero:
             return False
         self._run_dir.mkdir(parents=True, exist_ok=True)
         (self._run_dir / "epochs").mkdir(exist_ok=True)
@@ -132,7 +269,7 @@ class _BaseReconstructor(L.LightningModule):
 
     def _save_volume(self, v: torch.Tensor, path: Path) -> None:
         """Write ``v`` as an MRC at this module's voxel size."""
-        save_volume_mrc(path, v, self.voxel_size)
+        write_mrc(path, v, self.voxel_size)
 
     def reciprocal_lr_scheduler(self, *args: Any) -> float:
         """
@@ -147,9 +284,10 @@ class _BaseReconstructor(L.LightningModule):
 
     def on_train_batch_start(self, batch: Any, batch_idx: int) -> None:
         """Record the current learning rate before each batch."""
-        _log_current_lr(self.trainer, self.lr, self.log_lrs)
+        schedulers = self._training.schedulers if self._training is not None else []
+        _log_current_lr(schedulers, self.lr, self.log_lrs)
 
-    def on_train_batch_end(self, outputs: Any, batch: Any, batch_idx: int) -> None:
+    def on_train_batch_end(self, batch: Any, batch_idx: int) -> None:
         """Apply the Fourier-space k-mask to V after each gradient update."""
         _apply_kmask_inplace(self.V, self._kmask_half())
 
@@ -166,6 +304,15 @@ class _BaseReconstructor(L.LightningModule):
             self._kmask_half_cache = cached
         return cached[1]
 
+    def _fit_state(self) -> TrainingState:
+        """The fit in progress; the step counts below need one."""
+        if self._training is None:
+            raise RuntimeError(
+                "The schedule's step count is known only inside a fit "
+                "(`specter.ghostbuster._training.fit`)."
+            )
+        return self._training
+
     def n_training_steps_per_epoch(self) -> int:
         """
         Return the number of optimizer steps per training epoch.
@@ -173,17 +320,9 @@ class _BaseReconstructor(L.LightningModule):
         Returns
         -------
         int
-            Steps per epoch, accounting for gradient accumulation.
+            Steps per epoch: this rank's batches.
         """
-        if self.trainer.max_steps > -1:
-            return self.trainer.max_steps
-
-        self.trainer.fit_loop.setup_data()
-        assert self.trainer.train_dataloader is not None
-        dataset_size = len(self.trainer.train_dataloader)
-        n_steps = dataset_size // self.trainer.accumulate_grad_batches
-
-        return n_steps
+        return self._fit_state().batches_per_epoch
 
     def n_training_steps(self) -> int:
         """
@@ -194,44 +333,27 @@ class _BaseReconstructor(L.LightningModule):
         int
             Total scheduler steps across all epochs.
         """
-        if self.trainer.max_steps > -1:
-            return self.trainer.max_steps
-
-        max_epochs = self.trainer.max_epochs
-        if max_epochs is None or max_epochs < 1:
-            raise ValueError("OneCycleLR requires a positive trainer.max_epochs.")
-
+        max_epochs = self._fit_state().max_epochs
+        if max_epochs < 1:
+            raise ValueError("OneCycleLR requires a positive max_epochs.")
         return self.n_training_steps_per_epoch() * max_epochs
 
     def _metrics_path_suffix(self) -> str:
         """Filename suffix for saved metrics. Override for e.g. halfset labelling."""
         return ""
 
-    def _optimizers_list(self) -> list[Any]:
-        """Normalise ``self.optimizers()`` (Lightning returns one or a list) to a list."""
-        opts = self.optimizers()
-        if not isinstance(opts, (list, tuple)):
-            opts = [opts]
-        return list(opts)
-
     def _step_schedulers(self) -> None:
         """
-        Step every LR scheduler once, for manual optimisation.
+        Step every LR scheduler once.
 
-        No-op under automatic optimisation or when no scheduler is
-        configured (``self.lr is None``). ``ReduceLROnPlateau`` needs a
-        metric argument this single-step call can't supply, but
-        ``_build_lr_scheduler`` never constructs one -- encountering one
-        here would mean a caller bug, not a normal runtime condition.
+        No-op when no scheduler is configured (``self.lr is None``).
+        ``ReduceLROnPlateau`` needs a metric argument this single-step call
+        can't supply, but ``_build_lr_scheduler`` never constructs one --
+        encountering one here would mean a caller bug, not a normal runtime
+        condition.
         """
-        if self.automatic_optimization:
-            return
-        sch = self.lr_schedulers()
-        if not sch:
-            return
-        if not isinstance(sch, (list, tuple)):
-            sch = [sch]
-        for s in sch:
+        assert self._training is not None
+        for s in self._training.schedulers:
             if isinstance(s, ReduceLROnPlateau):
                 raise TypeError(
                     "ReduceLROnPlateau is not supported by this manual "
@@ -244,30 +366,20 @@ class _BaseReconstructor(L.LightningModule):
         """
         Reduce a per-rank scalar to a single global value, for logging only.
 
-        Under multi-GPU (DDP), each rank computes ``value`` from a different
-        local batch -- averaging across ranks here (matching DDP's own
-        gradient all-reduce semantics) makes the logged value reflect the
-        true global-batch loss, not just one rank's local view. A no-op
-        (returns ``value`` unchanged) outside DDP, or when no ``Trainer`` is
-        attached at all (e.g. calling ``_compute_loss``/``training_step``
-        directly without going through ``Trainer.fit()``) -- checks the
-        private ``_trainer`` attribute directly rather than the ``trainer``
-        property, since that property *raises* (rather than returning
-        ``None``) when unattached.
+        Under several ranks, each rank's ``value`` is its share-weighted
+        loss (see `_batch_total`), so the sum across ranks is the global
+        batch's loss, as the gradient all-reduce in `_step` sums the
+        gradients. A no-op (returns ``value`` detached) on one device, or
+        outside a fit (e.g. calling ``_compute_loss`` directly).
 
         Only ever call this on a value being logged/recorded. Never use its
-        result in place of the original ``value`` for ``backward()`` -- DDP
-        already synchronises gradients correctly via its own hook, and
-        averaging the loss a second time here before backward would double
-        that averaging and silently change the effective learning rate.
+        result in place of the original ``value`` for ``backward()`` --
+        `_step` already sums the gradients across ranks, and summing the
+        loss here before backward would count every rank's share again.
         """
-        if self._trainer is None or self.trainer.world_size <= 1:
+        if self._training is None or self._training.world_size <= 1:
             return value.detach()
-        # self.all_gather's signature also accepts/returns dict/list/tuple
-        # (for gathering nested structures); we only ever pass a Tensor, so
-        # the result is always a Tensor too.
-        gathered = cast(torch.Tensor, self.all_gather(value.detach()))
-        return gathered.mean()
+        return all_reduce_sum(value.detach().clone(), self._training.world_size)
 
     def _save_metrics(
         self,
@@ -277,16 +389,20 @@ class _BaseReconstructor(L.LightningModule):
     ) -> dict[str, Any] | None:
         """Build training metrics (loss, lr) and, by default, save them to JSON.
 
-        Rank-0-only under multi-GPU (DDP) to avoid every replica racing to
-        write the same file. ``log_total_loss``/``log_norm_loss`` are
-        gathered/averaged across ranks at the point they're recorded (see
-        ``_gather_for_logging``), so under DDP the saved metrics reflect the
-        true global-batch loss, not just rank 0's local view.
+        Rank-0-only under multi-GPU to avoid every replica racing to
+        write the same file. ``log_total_loss`` is
+        summed across ranks at the point it is recorded (see
+        ``_gather_for_logging``), so under multi-GPU the saved metrics
+        reflect the true global-batch loss, not just rank 0's local view.
         ``log_lrs`` needs no such gathering -- the learning rate is a
         deterministic function of step count, not of data.
 
         Parameters
         ----------
+        include_loss_std : bool
+            If True, include the per-epoch loss standard deviation.
+        include_lr_min : bool
+            If True, include the per-epoch minimum learning rate.
         write : bool
             Write ``metrics<suffix>.json`` to ``self._run_dir``. ``Reconstructor``
             passes ``False`` and folds the returned dict into a single
@@ -295,15 +411,15 @@ class _BaseReconstructor(L.LightningModule):
         if (
             self._run_dir is None
             or not self.log_total_loss
-            or not self.trainer.is_global_zero
+            or not self.is_global_zero
+            or self._training is None
         ):
             return None
 
         meta = _build_epoch_metrics(
             self.log_total_loss,
-            self.log_norm_loss,
             self.log_lrs,
-            self.current_epoch,
+            self._training.batches_per_epoch,
             include_loss_std=include_loss_std,
             include_lr_min=include_lr_min,
         )

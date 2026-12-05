@@ -72,10 +72,10 @@ import roma
 import torch
 
 from ..arrays import soft_voxelize_coordinates
-from ..config import ScalarOrRange, parse_scalar_or_range
+from .._scalar_range import ScalarOrRange, parse_scalar_or_range
 from ..fft import spatial_convolve3d_same
 from ..potential import build_atomic_potential_kernel
-from .membrane._field_spherical_harmonics import (
+from ._spherical_harmonics import (
     _interpolate_angular_grid,
     _sample_sh_coefficients,
     _synthesize_angular_grid,
@@ -115,10 +115,10 @@ _SHAPE_QUADRATURE_POINTS = 4096
 # l_max=6 puts the finest lumps at ~30 degrees of arc, i.e. features
 # roughly a quarter of the bead across, which is the scale colloidal gold
 # irregularity actually shows. spectrum_power=0.0 gives equal power per
-# mode; note the membrane backend's own default of 2.0 encodes the
-# Helfrich thermal bending spectrum of a lipid bilayer, which has no
-# analogue in a metal nanoparticle -- a bead's irregularity comes from
-# growth and twinning, not bending modes.
+# mode. A power of 2.0 would instead encode the Helfrich thermal bending
+# spectrum of a lipid bilayer, which has no analogue in a metal
+# nanoparticle -- a bead's irregularity comes from growth and twinning,
+# not bending modes.
 _ROUGHNESS_L_MAX = 6
 _ROUGHNESS_SPECTRUM_POWER = 0.0
 
@@ -205,8 +205,8 @@ class _BeadShape:
         self.roughness = roughness
         l_max = _ROUGHNESS_L_MAX
 
-        # Reuse the membrane backend's harmonic machinery rather than
-        # rolling a second copy: `_sample_sh_coefficients` normalises the
+        # The harmonic machinery lives in `_spherical_harmonics`:
+        # `_sample_sh_coefficients` normalises the
         # coefficient set so the perturbation's RMS over the sphere is
         # exactly 1 by Parseval (no empirical rescaling needed), and its
         # real-SH combination carries the sqrt(2)*(-1)^m factors an
@@ -224,8 +224,7 @@ class _BeadShape:
         # evaluating the harmonics per point makes a bead take seconds.
         # The field is band-limited to `l_max`, so its finest angular
         # structure is ~180/l_max degrees and this grid oversamples it
-        # ~12x. Same trick, and the same helpers,
-        # `generate_membrane_field_spherical_harmonics` uses.
+        # ~12x.
         n_theta = 12 * l_max + 1
         self._table = _synthesize_angular_grid(
             self._coeffs, l_max, n_theta, 2 * n_theta

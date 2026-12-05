@@ -3,7 +3,7 @@ Test that SPECTER's forward-model engines can be composed by hand, without
 the `specter.imaging` objects, and that doing so reproduces the objects'
 output given identical parameters.
 
-This mirrors demo-notebooks/create_particle_stack_modular/particle_stack_generator_modular.ipynb:
+This mirrors docs/tutorials/custom-forward-model.md:
 rotate -> pad -> scatter -> aberrate -> detect, calling
 ``VolumeRotator``/``Scattering``/``Aberration``/``Detector`` directly. If the
 chain ever changes order, defaults, or the defocus midplane shift, this test
@@ -20,7 +20,7 @@ from specter import rotations
 from specter.aberrations import Aberration, defocus_midplane_shift
 from specter.arrays import compute_nz, pad_volume
 from specter.imaging import CTF, Exposure, Poses, Specimen, simulate_particles
-from specter.microscope import Detector
+from specter.detectors import Detector
 from specter.rotations import VolumeRotator
 from specter.scattering import Scattering
 from specter.settings import Envelopes, Propagation
@@ -61,7 +61,8 @@ def test_modular_pipeline_matches_image_generator():
     nz = compute_nz(nxy, None, pixel_size)
     pad_nxy = nxy + (nxy // 2) * 2
 
-    rotator = VolumeRotator(nz, nxy, nxy, origin="relion")
+    # The chain's default rotation: exact, through the template's transform.
+    rotator = VolumeRotator(nz, nxy, nxy, origin="relion", mode="exact")
     R = roma.unitquat_to_rotmat(quaternions)
     T = rotations.translations_angstrom_to_torch(translations, nxy, pixel_size)
     theta = rotations.build_affine_matrix(R, T)
@@ -119,7 +120,7 @@ def test_modular_pipeline_matches_image_generator():
         noise_model=None,
         oversample=s,
         focal_spread=FocalSpread.from_instrument(
-            env.cc,
+            env.cc * 1e7,  # mm -> A
             voltage * 1e3,
             env.energy_spread,
             env.deltaV_V,

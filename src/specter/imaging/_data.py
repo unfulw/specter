@@ -12,6 +12,9 @@ them.
 from __future__ import annotations
 
 import contextlib
+import math
+import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
@@ -19,7 +22,7 @@ import roma
 import torch
 
 from .. import rotations
-from ..config._scalar_range import ScalarOrRange, parse_scalar_or_range
+from .._scalar_range import ScalarOrRange, parse_scalar_or_range
 
 __all__ = ["CTF", "Exposure", "Poses"]
 
@@ -66,6 +69,32 @@ def sample_uniform(value: ScalarOrRange, n: int) -> torch.Tensor:
     """`n` draws from a scalar or a ``[low, high]`` range, uniform per image."""
     low, high = parse_scalar_or_range(value)
     return torch.rand(n) * (high - low) + low
+
+
+def _phase_shift_radians(radians: Any, degrees: Any) -> Any:
+    """
+    The phase shift in radians from `radians`, or from the deprecated
+    `degrees`; 0 when neither is given.
+
+    `degrees` may be a scalar, a ``[low, high]`` range (string or list) or a
+    tensor, and keeps that form.
+    """
+    if degrees is None:
+        return 0.0 if radians is None else radians
+    if radians is not None:
+        raise ValueError("give phase_shift_rad (radians) or phase_shift, not both")
+    warnings.warn(
+        "phase_shift in degrees is deprecated; pass phase_shift_rad in radians "
+        "(CryoSPARC's ctf/phase_shift_rad).",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    if isinstance(degrees, torch.Tensor):
+        return torch.deg2rad(degrees)
+    low, high = parse_scalar_or_range(degrees)
+    if low == high:
+        return math.radians(low)
+    return [math.radians(low), math.radians(high)]
 
 
 #: Keys for the seeds of the per-image draws made here, distinct from the
@@ -127,6 +156,46 @@ class Poses:
         """
         with _drawn(seed, _SEED_POSES):
             quaternions = rotations.random_quaternion(n).reshape(n, 4)
+            shifts = 2 * (torch.rand(n, 2) - 0.5) * shift
+        return cls(quaternions, shifts, torch.arange(n))
+
+    @classmethod
+    def resample(
+        cls,
+        orientations: torch.Tensor | Poses,
+        n: int,
+        shift: float = 0.0,
+        *,
+        seed: int | None = None,
+    ) -> Poses:
+        """
+        `n` orientations with the viewing directions of existing poses.
+
+        Each draw takes one source pose's viewing direction and a uniformly
+        random in-plane angle, so the stack reproduces the source's
+        preferred orientations at any size; see
+        :func:`~specter.rotations.resample_viewing_directions`. The source
+        poses must be expressed in the frame of the structure being imaged.
+
+        Parameters
+        ----------
+        orientations : torch.Tensor or Poses
+            The source poses: unit quaternions of shape ``(m, 4)`` in roma's
+            convention, such as :func:`~specter.io.read_orientations`
+            returns, or a `Poses`.
+        n : int
+            Image count.
+        shift : float, optional
+            Largest in-plane shift along each axis, in Angstrom; each image
+            is shifted uniformly within ``[-shift, shift]``. Default 0.
+        seed : int, optional
+            Draw from this seed rather than the global generator, which is
+            left untouched. Default None.
+        """
+        if isinstance(orientations, Poses):
+            orientations = orientations.quaternions
+        with _drawn(seed, _SEED_POSES):
+            quaternions = rotations.resample_viewing_directions(orientations, n)
             shifts = 2 * (torch.rand(n, 2) - 0.5) * shift
         return cls(quaternions, shifts, torch.arange(n))
 
@@ -202,7 +271,8 @@ class CTF:
         astigmatism: float | torch.Tensor = 0.0,
         astigmatism_angle: float | torch.Tensor = 0.0,
         cs: float = 2.7,
-        phase_shift: float | torch.Tensor = 0.0,
+        phase_shift_rad: float | torch.Tensor | None = None,
+        phase_shift: float | torch.Tensor | None = None,
     ) -> CTF:
         """
         Build from readable units, one value or one per image for each term.
@@ -219,9 +289,14 @@ class CTF:
             Major-axis angle in degrees. Default 0.
         cs : float, optional
             Spherical aberration in millimetres. Default 2.7.
+        phase_shift_rad : float or torch.Tensor, optional
+            Phase-plate shift in radians, as CryoSPARC's
+            ``ctf/phase_shift_rad``. Default 0.
         phase_shift : float or torch.Tensor, optional
-            Phase-plate shift in degrees. Default 0.
+            Deprecated: the same shift in degrees. Emits a DeprecationWarning;
+            giving both raises.
         """
+        phase_shift_rad = _phase_shift_radians(phase_shift_rad, phase_shift)
         n = n if n is not None else torch.as_tensor(defocus).numel()
         # Every term on the defocus's device, so a CUDA defocus gives a CUDA
         # CTF rather than a mix the first subtraction refuses.
@@ -233,9 +308,7 @@ class CTF:
                 "dfu": dfu,
                 "dfv": dfu - per_image(astigmatism, n, "astigmatism", device),
                 "dfang": per_image(astigmatism_angle, n, "astigmatism_angle", device),
-                "phaseshift": torch.deg2rad(
-                    per_image(phase_shift, n, "phase_shift", device)
-                ),
+                "phaseshift": per_image(phase_shift_rad, n, "phase_shift_rad", device),
             }
         )
 
@@ -248,14 +321,17 @@ class CTF:
         astigmatism: ScalarOrRange = 0.0,
         astigmatism_angle: ScalarOrRange = 0.0,
         cs: float = 2.7,
-        phase_shift: ScalarOrRange = 0.0,
+        phase_shift_rad: ScalarOrRange | None = None,
+        phase_shift: ScalarOrRange | None = None,
         seed: int | None = None,
     ) -> CTF:
         """
         Draw `n` sets of terms, each a scalar or a ``[low, high]`` range
-        sampled uniformly per image; units as :meth:`from_values`. Draws from
-        `seed` when given, else from the global generator.
+        sampled uniformly per image; units as :meth:`from_values`, the phase
+        shift in radians (`phase_shift`, in degrees, is deprecated). Draws
+        from `seed` when given, else from the global generator.
         """
+        phase_shift_rad = _phase_shift_radians(phase_shift_rad, phase_shift)
         with _drawn(seed, _SEED_CTF):
             return cls.from_values(
                 sample_uniform(defocus, n),
@@ -263,7 +339,7 @@ class CTF:
                 astigmatism=sample_uniform(astigmatism, n),
                 astigmatism_angle=sample_uniform(astigmatism_angle, n),
                 cs=cs,
-                phase_shift=sample_uniform(phase_shift, n),
+                phase_shift_rad=sample_uniform(phase_shift_rad, n),
             )
 
     def __len__(self) -> int:
@@ -375,6 +451,26 @@ class Exposure:
     def doses(self, n: int) -> torch.Tensor:
         """The dose of each of `n` images, float32."""
         return per_image(self.dose, n, "dose")
+
+    def damage_envelope(
+        self, dose: float, pre_exposure: float, voltage: float
+    ) -> Callable[[torch.Tensor], torch.Tensor]:
+        """
+        The dose envelope of one image of this exposure, received after
+        `pre_exposure` e-/A^2 (:func:`~specter.potential.dose_damage_envelope`,
+        under these frames, weights and weighting).
+        """
+        from ..potential import dose_damage_envelope
+
+        return dose_damage_envelope(
+            dose,
+            pre_exposure,
+            weighted=self.weighted,
+            voltage=voltage,
+            n_frames=self.n_frames,
+            frame_weights=self.weights,
+            frame_weights_max_frequency=self.weights_max_frequency,
+        )
 
     def __getitem__(self, i: slice | torch.Tensor) -> Exposure:
         dose = torch.as_tensor(self.dose)

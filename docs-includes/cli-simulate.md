@@ -32,8 +32,8 @@ specter simulate particles [OPTIONS]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--cs_path` | `TEXT` | _none_ | Path to a CryoSPARC .cs file to drive generation from real pixel_size/voltage/alpha/poses/CTF instead of random sampling. |
-| `--star_path` | `TEXT` | _none_ | Path to a RELION .star file to drive generation from real pixel_size/voltage/alpha/poses/CTF instead of random sampling. Mutually exclusive with --cs_path. |
+| `--cs_path` | `TEXT` | _none_ | Path to a CryoSPARC .cs file to reproduce particle for particle: image i takes row i's pose and CTF, and pixel_size/voltage/alpha come from the file. To sample new particles with the file's viewing-direction distribution instead, use --orientation_distribution_path. |
+| `--star_path` | `TEXT` | _none_ | Path to a RELION .star file to reproduce particle for particle, as --cs_path does for a .cs file. Mutually exclusive with --cs_path. |
 
 **Specimen**{ #specter-simulate-particles-specimen }
 
@@ -61,6 +61,25 @@ specter simulate particles [OPTIONS]
 | `--defocus` | `TEXT` | `[5000.0, 15000.0]` | Defocus in Angstrom: a single value (e.g. 8000) for constant defocus, or 'low,high' (e.g. 5000,15000) to sample uniformly per particle (in a TOML config, write the range as [5000, 15000]). |
 | `--shift` | `FLOAT` | `2.0` | Max in-plane shift in Angstrom (uniform +/-shift). |
 | `--n_particles` | `INTEGER` | `20` | Number of particles to simulate. |
+| `--orientation_distribution_path` | `TEXT` | _none_ | A viewing-direction distribution to draw particle orientations from, in place of uniform ones, to reproduce preferred orientations. Either a histogram of particle counts over elevation (rows, -90 to 90 deg) and azimuth (columns, -180 to 180 deg) as a .npy/.csv/.txt table, or the viewing direction distribution .bild file a CryoSPARC refinement saves, neither of which needs a dataset; or a CryoSPARC .cs / RELION .star file, whose poses are used unbinned. Every particle is new: it draws a viewing direction and a random in-plane angle, and nothing else is read from the file. Crowding neighbours are drawn the same way. Not combined with --cs_path/--star_path, which replay a dataset. |
+
+**Phase plate**{ #specter-simulate-particles-phase-plate }
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--phase_plate` | `ideal` \| `volta` \| `laser` | `ideal` | How phase_shift_rad reaches each spatial frequency. 'ideal' shifts every frequency but DC by the full amount. 'volta' shifts frequency k by phase_shift_rad * (1 - exp(-k^2 / (2 r^2))), r = phase_plate_cuton, so frequencies below the cut-on pass with the unscattered beam. 'laser' is the laser phase plate of the lpp_* fields, which it requires along with aberration_backend='torch_ctf'. |
+| `--phase_plate_cuton` | `FLOAT` | _none_ | Gaussian cut-on r of the Volta phase plate, in 1/Angstrom, for phase_plate='volta' only. Unset: 0.005, Parakeet 0.4.7's default. |
+| `--aberration_backend` | `legacy` \| `torch_ctf` | `legacy` | Transfer-function engine. 'legacy' is specter's own; 'torch_ctf' is the torch-ctf engine, verified against it term by term and the only one with the laser phase plate. |
+| `--lpp_NA` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Numerical aperture of the laser focus. |
+| `--lpp_laser_wavelength_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Laser wavelength in Angstrom. |
+| `--lpp_focal_length_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Focal length of the objective lens in Angstrom. |
+| `--lpp_laser_xy_angle_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): In-plane angle of the laser axis, in degrees. |
+| `--lpp_laser_xz_angle_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Out-of-plane angle of the laser axis, in degrees. |
+| `--lpp_laser_long_offset_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Offset of the laser focus along its axis, in Angstrom. |
+| `--lpp_laser_trans_offset_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Offset of the laser focus across its axis, in Angstrom. |
+| `--lpp_laser_polarization_angle_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Laser polarization angle, in degrees. |
+| `--lpp_peak_phase_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Peak phase shift of the laser standing wave, in degrees (nonzero). |
+| `--lpp_dual_laser` | `True` \| `False` | `False` | Laser phase plate (phase_plate='laser'): two crossed lasers. |
 
 **Absorption**{ #specter-simulate-particles-absorption }
 
@@ -94,7 +113,7 @@ specter simulate particles [OPTIONS]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--device` | `TEXT` | `cuda` | Device to use: cpu \| cuda \| cuda:0 \| 0,1,2,3. A comma-separated list splits the stack across the devices, one worker each; the stack is the one a single device makes. |
-| `--batchsize` | `INTEGER` | `auto` | Number of particles per forward pass. Unset (or 'auto' in a TOML config, which is the default) takes the smaller of what fits in the memory free on --device at run time and what is worth batching -- past the point where one forward pass already saturates the device, a bigger batch costs memory without going faster. See specter.memory.recommend_batchsize. |
+| `--batchsize` | `INTEGER` \| `auto` | `auto` | Number of particles per forward pass. 'auto' (the default) takes the smaller of what fits in the memory free on --device at run time and what is worth batching -- past the point where one forward pass already saturates the device, a bigger batch costs memory without going faster. See specter.memory.recommend_batchsize. |
 
 **Output & job tracking**{ #specter-simulate-particles-output-job-tracking }
 
@@ -131,15 +150,16 @@ specter simulate particles [OPTIONS]
 | `--crowd_max_distance_z` | `FLOAT` | _none_ | Maximum z-distance between crowded particles in Angstrom. |
 | `--pad_fft` | `True` \| `False` | `True` | Pad the volume for FFT to avoid edge artifacts. |
 | `--oversample` | `INTEGER` | `2` | Grid refinement for the multislice recursion, the Fourier-space counterpart of pad_fft: slices are interpolated onto an xy grid this many times finer (same frame, higher Nyquist), so the transmission-times-wave product no longer wraps at Nyquist; the image is formed on that grid as well and its intensity sampled to the pixels. 1 reproduces the volume-grid recursion (0.2-1.1% of the scattered power in error, 1.9% at Nyquist); 2 is at the float32 noise floor for ~3x the multislice time. Also applied to Rytov's and projection's final exponential, which aliases identically, at negligible cost; first Born and ctf are linear and unaffected. |
+| `--slice_thickness` | `FLOAT` | _none_ | Multislice slice thickness in A, rounded to whole voxels: each group of voxel slices is projected into one slice and propagated over its depth, as MULTEM and Parakeet build their slices. Unset (the default) is one voxel. On noise-free particle images the image moves by about 0.2-0.35% of its standard deviation per A of slice and its power spectrum by under 0.2% to 0.9 Nyquist; 2.2 A slices run a thick-ice multislice 1.7x faster. |
 | `--scattering_factors` | `kirkland` \| `lobato` \| `shtyrov` | `shtyrov` | Atomic scattering-factor parameterization used to build the structure's scattering potential. |
 | `--potential_method` | `analytic` \| `2d` \| `3d` | `analytic` | Voxelization method for the structure's own potential: 'analytic' (per-atom closed-form, no splat/FFT), '2d' (soft XY, hard Z), or '3d' (trilinear). Ice is built by its own path and is unaffected by this. |
 | `--rcut` | `FLOAT` | _none_ | Cutoff radius in Angstrom for the atomic potential kernel. Auto-detected per-structure if unset. |
 | `--conv_backend` | `fftconvolve` \| `conv3d` \| `auto` | `fftconvolve` | Convolution backend for potential building. Unused for potential_method='analytic'. |
 | `--periodic` | `True` \| `False` | `False` | Wrap atom density across the box faces when voxelizing. Keep false for a particle -- a protein is a finite object, so wrapping smears its edge density onto the opposite face. Requires potential_method='3d'; 'analytic' and '2d' raise. |
 | `--shtyrov_params_path` | `TEXT` | _none_ | Override the bundled Shtyrov parameter table. |
-| `--ews_curvature_sign` | `negative` \| `positive` | `positive` | Ewald-sphere curvature sign. Reconstruct the stack with the same sign: a mismatch costs resolution wherever the curvature matters. |
+| `--ews_curvature_sign` | `negative` \| `positive` | `negative` | Ewald-sphere curvature sign. Reconstruct the stack with the same sign: a mismatch costs resolution wherever the curvature matters. |
 | `--klim` | `FLOAT` | _none_ | Bandlimit for Kirkland's FFT anti-aliasing, as a fraction of Nyquist. Kirkland recommends 0.66 (2/3), which prevents aliasing but discards real spatial frequency content above it. Unset (the default) keeps the full Nyquist range and accepts the aliasing. |
-| `--rotate_mode` | `real` \| `fourier` | `real` | Volume rotation method: 'real' (trilinear interpolation) or 'fourier' (no boundary artifacts). |
+| `--rotate_mode` | `real` \| `fourier` \| `exact` \| `surface` | _none_ | How the template is turned to each particle's pose. Unset (the default) pairs it with scattering_model: surface for projection, firstborn, rytov and ctf, exact for multislice and kinematic, and exact for any model once crowding, ice or damage dress the template, which the surface cannot carry. surface: sample the template's transform on the posed Ewald surface. exact: turn the template through its transform with a NUFFT (periodic: it warns when more than 1% of the template could wrap across a face). real/fourier: trilinear interpolation, which keeps about half (real) or 0.8 (fourier) of the amplitude near Nyquist. |
 | `--bulk_scattering_factors` | `kirkland` \| `lobato` \| `shtyrov` | `kirkland` | Atomic scattering-factor parameterization for the ice -- everything rendered that is not a biomolecule. Deliberately separate from scattering_factors: Shtyrov is fitted for biomolecules, and these materials are outside that domain. |
 | `--ice_relax_steps` | `INTEGER` | `0` | Local MLBOP seam-relaxation steps, only used when ice_model='gd' tiles multiple cached blocks. |
 | `--ice_motion_variance` | `FLOAT` | _none_ | Beam-induced displacement of the water, per axis, in A^2 per e-/A^2 (McMullan et al. 2015's sigma0^2, 0.38 for their 300 kV exposure, as measured from the 3.7 A ring). The ice fluctuation is filtered to what survives the summed exposure, frame weights included, using a decorrelation measured on relaxed ice trajectories; its mean is kept. With dose_envelope on, needs dose_envelope_target='specimen'. Unset: frozen ice. |
@@ -153,7 +173,7 @@ specter simulate particles [OPTIONS]
 | `--seed` | `INTEGER` | _none_ | RNG seed for pose, CTF, dose, ice, crowding and noise sampling. Auto-generated and logged if unset. Each particle's crowding, ice and noise are drawn from a generator seeded by (seed, particle index), so the stack is the same for any batchsize and any number of devices. |
 | `--astigmatism` | `TEXT` | `0.0` | Astigmatism magnitude (dfu - dfv) in Angstrom: a single value for constant, or 'low,high' ([low, high] in TOML) to sample uniformly per particle. |
 | `--astigmatism_angle` | `TEXT` | `[0.0, 180.0]` | Astigmatism angle in degrees: a single value or 'low,high' ([low, high] in TOML) range. Irrelevant when astigmatism is 0. |
-| `--phaseshift` | `TEXT` | `0.0` | Phase shift in radians (e.g. from a Volta phase plate): a single value or 'low,high' ([low, high] in TOML) range. |
+| `--phase_shift_rad`, `--phaseshift` | `TEXT` | `0.0` | Phase-plate phase shift in radians, as CryoSPARC's ctf/phase_shift_rad: a single value or 'low,high' ([low, high] in TOML) range. 'phaseshift' is a deprecated alias. |
 | `--tiltx` | `TEXT` | `0.0` | Beam tilt (x) in radians: a single value or 'low,high' ([low, high] in TOML) range. |
 | `--tilty` | `TEXT` | `0.0` | Beam tilt (y) in radians: a single value or 'low,high' ([low, high] in TOML) range. |
 | `--trefoil1` | `TEXT` | `0.0` | First trefoil (3-fold astigmatism) component in Angstrom^3: a single value or 'low,high' ([low, high] in TOML) range. |
@@ -191,6 +211,7 @@ specter simulate micrograph [OPTIONS]
 | `--pixel_size` | `FLOAT` | `1.0` | Pixel size in Angstrom. |
 | `--micrograph_size` | `INTEGER` | `4096` | Micrograph size in pixels (square). |
 | `--ice_thickness` | `FLOAT` | `500.0` | Ice thickness in Angstrom. 0 = minimum (particle box size). For ice_profile='wedge' without a range this is the thickness at the centre of the field; for 'meniscus' it is the thickness at the hole centre. |
+| `--orientation_distribution_path` | `TEXT` | _none_ | A viewing-direction distribution to draw particle orientations from, in place of uniform ones, to reproduce preferred orientations. Either a histogram of particle counts over elevation (rows, -90 to 90 deg) and azimuth (columns, -180 to 180 deg) as a .npy/.csv/.txt table, or the viewing direction distribution .bild file a CryoSPARC refinement saves, neither of which needs a dataset; or a CryoSPARC .cs / RELION .star file, whose poses are used unbinned. Every particle is new: it draws a viewing direction and a random in-plane angle, and nothing else is read from the file. |
 
 **Microscope**{ #specter-simulate-micrograph-microscope }
 
@@ -201,6 +222,25 @@ specter simulate micrograph [OPTIONS]
 | `--defocus` | `TEXT` | `[5000.0, 15000.0]` | Defocus in Angstrom: a single value (e.g. 8000) for constant defocus, or 'low,high' (e.g. 5000,15000) to sample uniformly per micrograph (in a TOML config, write the range as [5000, 15000]). |
 | `--cs` | `FLOAT` | `2.0` | Spherical aberration in mm (1-3 mm typical). |
 | `--alpha` | `FLOAT` | `0.1` | Amplitude contrast ratio. |
+
+**Phase plate**{ #specter-simulate-micrograph-phase-plate }
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--phase_shift_rad`, `--phaseshift` | `FLOAT` | `0.0` | Phase-plate phase shift in radians, as CryoSPARC's ctf/phase_shift_rad (pi/2 for a Volta plate at its working point), the same for every image. 'phaseshift' is a deprecated alias. |
+| `--phase_plate` | `ideal` \| `volta` \| `laser` | `ideal` | How phase_shift_rad reaches each spatial frequency. 'ideal' shifts every frequency but DC by the full amount. 'volta' shifts frequency k by phase_shift_rad * (1 - exp(-k^2 / (2 r^2))), r = phase_plate_cuton, so frequencies below the cut-on pass with the unscattered beam. 'laser' is the laser phase plate of the lpp_* fields, which it requires along with aberration_backend='torch_ctf'. |
+| `--phase_plate_cuton` | `FLOAT` | _none_ | Gaussian cut-on r of the Volta phase plate, in 1/Angstrom, for phase_plate='volta' only. Unset: 0.005, Parakeet 0.4.7's default. |
+| `--aberration_backend` | `legacy` \| `torch_ctf` | `legacy` | Transfer-function engine. 'legacy' is specter's own; 'torch_ctf' is the torch-ctf engine, verified against it term by term and the only one with the laser phase plate. |
+| `--lpp_NA` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Numerical aperture of the laser focus. |
+| `--lpp_laser_wavelength_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Laser wavelength in Angstrom. |
+| `--lpp_focal_length_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Focal length of the objective lens in Angstrom. |
+| `--lpp_laser_xy_angle_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): In-plane angle of the laser axis, in degrees. |
+| `--lpp_laser_xz_angle_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Out-of-plane angle of the laser axis, in degrees. |
+| `--lpp_laser_long_offset_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Offset of the laser focus along its axis, in Angstrom. |
+| `--lpp_laser_trans_offset_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Offset of the laser focus across its axis, in Angstrom. |
+| `--lpp_laser_polarization_angle_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Laser polarization angle, in degrees. |
+| `--lpp_peak_phase_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Peak phase shift of the laser standing wave, in degrees (nonzero). |
+| `--lpp_dual_laser` | `True` \| `False` | `False` | Laser phase plate (phase_plate='laser'): two crossed lasers. |
 
 **Absorption**{ #specter-simulate-micrograph-absorption }
 
@@ -331,6 +371,25 @@ specter simulate tiltseries [OPTIONS]
 | --- | --- | --- | --- |
 | `--defocus` | `FLOAT` | `22000.0` | Defocus in Angstrom (positive = underfocus). |
 
+**Phase plate**{ #specter-simulate-tiltseries-phase-plate }
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--phase_shift_rad`, `--phaseshift` | `FLOAT` | `0.0` | Phase-plate phase shift in radians, as CryoSPARC's ctf/phase_shift_rad (pi/2 for a Volta plate at its working point), the same for every image. 'phaseshift' is a deprecated alias. |
+| `--phase_plate` | `ideal` \| `volta` \| `laser` | `ideal` | How phase_shift_rad reaches each spatial frequency. 'ideal' shifts every frequency but DC by the full amount. 'volta' shifts frequency k by phase_shift_rad * (1 - exp(-k^2 / (2 r^2))), r = phase_plate_cuton, so frequencies below the cut-on pass with the unscattered beam. 'laser' is the laser phase plate of the lpp_* fields, which it requires along with aberration_backend='torch_ctf'. |
+| `--phase_plate_cuton` | `FLOAT` | _none_ | Gaussian cut-on r of the Volta phase plate, in 1/Angstrom, for phase_plate='volta' only. Unset: 0.005, Parakeet 0.4.7's default. |
+| `--aberration_backend` | `legacy` \| `torch_ctf` | `legacy` | Transfer-function engine. 'legacy' is specter's own; 'torch_ctf' is the torch-ctf engine, verified against it term by term and the only one with the laser phase plate. |
+| `--lpp_NA` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Numerical aperture of the laser focus. |
+| `--lpp_laser_wavelength_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Laser wavelength in Angstrom. |
+| `--lpp_focal_length_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Focal length of the objective lens in Angstrom. |
+| `--lpp_laser_xy_angle_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): In-plane angle of the laser axis, in degrees. |
+| `--lpp_laser_xz_angle_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Out-of-plane angle of the laser axis, in degrees. |
+| `--lpp_laser_long_offset_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Offset of the laser focus along its axis, in Angstrom. |
+| `--lpp_laser_trans_offset_angstrom` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Offset of the laser focus across its axis, in Angstrom. |
+| `--lpp_laser_polarization_angle_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Laser polarization angle, in degrees. |
+| `--lpp_peak_phase_deg` | `FLOAT` | _none_ | Laser phase plate (phase_plate='laser'): Peak phase shift of the laser standing wave, in degrees (nonzero). |
+| `--lpp_dual_laser` | `True` \| `False` | `False` | Laser phase plate (phase_plate='laser'): two crossed lasers. |
+
 **Tilt geometry**{ #specter-simulate-tiltseries-tilt-geometry }
 
 | Flag | Type | Default | Description |
@@ -339,6 +398,19 @@ specter simulate tiltseries [OPTIONS]
 | `--max_tilt_angle` | `FLOAT` | `45.0` | Maximum tilt angle in degrees. |
 | `--n_tilts` | `INTEGER` | `61` | Number of tilt angles (evenly spaced from min to max). |
 | `--tilt_axis` | `x` \| `y` | `y` | Tilt axis. |
+
+**Specimen deformation**{ #specter-simulate-tiltseries-specimen-deformation }
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--deformation_model` | `dome` \| `random` \| `none` | `none` | Beam-induced bending of the specimen over the series: 'dome' (a film over a circular support hole, clamped at its rim), 'random' (a smooth random deflection with no support geometry, for a cell or a lamella), or 'none'. Every point moves with the bent midplane as in a thin plate, and each tilt sees the bend grown to the exposure it was recorded at. |
+| `--deformation_height` | `FLOAT` | _none_ | Scale of the bend once the burst is over, in Angstrom: the dome's central deflection (positive towards the volume's last z slice) or the random deflection's RMS. Required with a model. Measured: 150-250 A over holey carbon (Brilot et al. 2012), below 1 A on gold foil with narrow holes (Naydenova et al. 2020). |
+| `--deformation_hole_radius` | `FLOAT` | `6000.0` | deformation_model='dome' only: support hole radius in Angstrom. |
+| `--deformation_hole_offset` | `TEXT` | `0.0` | deformation_model='dome' only: the hole's centre relative to the volume's centre as 'x,y' in Angstrom ([x, y] in TOML). A tilt series images a patch of a hole, so this decides whether it sees the dome's crown, its flank or its rim. |
+| `--deformation_correlation_length` | `FLOAT` | `10000.0` | deformation_model='random' only: length over which the deflection decorrelates, in Angstrom. Default 1 um, within the 0.33-2.9 um fitted to beam-induced motion (Zivanov et al. 2019). |
+| `--deformation_burst_dose` | `FLOAT` | `2.0` | Exposure in e-/Angstrom^2 over which the bend develops: the deflection at accumulated exposure D is height * (1 - exp(-D / burst_dose)). |
+| `--deformation_labels` | `TEXT` | _none_ | Instance-label volume (.mrc) on the specimen volume's grid, 0 for background. Each labelled object no wider than 1000 Angstrom is displaced and turned by the bend as a rigid body rather than strained with the film around it. Default: the `_protein_labels.mrc` that `specter build tomogram` writes beside the volume, when it is there; without one the whole specimen follows the film. |
+| `--deformation_picks_dir` | `TEXT` | _none_ | Directory of copick .ndjson picks for the specimen, e.g. `specter build tomogram`'s output directory. Each pick file is written again per tilt with the positions and orientations the bend gave its particles at that tilt. |
 
 **Absorption**{ #specter-simulate-tiltseries-absorption }
 
@@ -383,7 +455,7 @@ specter simulate tiltseries [OPTIONS]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--micrograph_size` | `INTEGER` | _none_ | Output tilt-image size in pixels (square). Defaults to the XY dimension of the specimen volume. |
+| `--micrograph_size` | `INTEGER` | _none_ | Output tilt-image size in pixels (square). Defaults to the XY dimension of the specimen volume, or to the field of view of a tomogram built with max_tilt_angle. |
 | `--convergence_angle` | `FLOAT` | _none_ | Beam convergence semi-angle in mrad, for the Cs (spatial coherence) envelope. |
 | `--cc` | `FLOAT` | `2.7` | Chromatic aberration coefficient in mm, for the temporal coherence loss from the beam's energy spread. Default 2.7, the Titan Krios objective; 0 disables it. On by default since every real image carries it, filtered or not. |
 | `--energy_spread` | `FLOAT` | `0.7` | FWHM of the beam energy spread in eV, used by the Cc envelope. |
@@ -402,4 +474,5 @@ specter simulate tiltseries [OPTIONS]
 | `--bulk_scattering_factors` | `kirkland` \| `lobato` \| `shtyrov` | `kirkland` | Atomic scattering-factor parameterization for the ice -- everything rendered that is not a biomolecule. Deliberately separate from scattering_factors: Shtyrov is fitted for biomolecules, and these materials are outside that domain. |
 | `--pad_fft` | `True` \| `False` | `True` | Give the multislice canvas a zero-filled margin so the FFT cannot join the frame's opposite edges. Under tilt those edges cross the slab at different depths, and without the margin the image's edges darken: a uniform slab at 60 degrees is 16% off flat. Costs about 5-9% per tilt. |
 | `--oversample` | `INTEGER` | `2` | Grid refinement for the multislice recursion, the Fourier-space counterpart of pad_fft: slices are interpolated onto an xy grid this many times finer (same frame, higher Nyquist), so the transmission-times-wave product no longer wraps at Nyquist; the image is formed on that grid as well and its intensity sampled to the pixels. 1 reproduces the volume-grid recursion (0.2-1.1% of the scattered power in error, 1.9% at Nyquist); 2 is at the float32 noise floor for ~3x the multislice time. Also applied to Rytov's and projection's final exponential, which aliases identically, at negligible cost; first Born and ctf are linear and unaffected. |
+| `--interpolation` | `linear` \| `cubic` | `cubic` | How each tilt reads the volume between its voxels: cubic (a cubic B-spline) \| linear (trilinear). Trilinear takes about 0.6 of the time per tilt and attenuates fine detail: at a period of 2.5 voxels it keeps 0.5 of the power, where the spline keeps 0.9. |
 | `--seed` | `INTEGER` | _none_ | RNG seed for ice and noise sampling, and for the tomogram --tomogram_config builds when that config sets no seed of its own. Auto-generated and logged if unset. |

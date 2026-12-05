@@ -3,8 +3,9 @@ Multi-species hard-sphere packing for specimen generation.
 
 :func:`pack_hard_spheres_3d` -- Random Sequential Addition (RSA) [1]_, fully
 vectorized across candidates, fast (sub-second to a few seconds at a few
-thousand instances). This is the backend behind `specter build tomogram`
-(`specimen.tomogram.TomogramSpecimenGenerator`).
+thousand instances). `specter build tomogram`
+(`specimen.tomogram.TomogramSpecimenGenerator`) places membrane instances
+and gold beads with it; proteins go through `pack_shapes_3d`.
 
 RSA saturates well below random close packing: identical spheres in three
 dimensions reach 0.3841 at saturation [2]_ (0.38278 in [3]_). This packer
@@ -49,6 +50,8 @@ References
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -73,7 +76,9 @@ def estimate_protein_box_size(max_diameter: float, voxel_size: float) -> int:
     Parameters
     ----------
     max_diameter : float
+        Maximum diameter of the molecule, Å.
     voxel_size : float
+        Voxel size, Å.
 
     Returns
     -------
@@ -176,6 +181,15 @@ def draw_species_pool(
         drawn.append(k)
         n_drawn += k.numel()
         accumulated = float(running[k.numel() - 1])
+
+    if accumulated < target_volume:
+        warnings.warn(
+            f"draw_species_pool stopped at its cap of {max_draws:,} candidates, "
+            f"with {accumulated / box_volume:.3g} of the requested "
+            f"{occupancy_fraction:.3g} occupancy drawn; the packed specimen "
+            "will be sparser than asked.",
+            stacklevel=2,
+        )
 
     species_idx = torch.cat(drawn) if drawn else torch.zeros(0, dtype=torch.long)
     radii = radii_host[species_idx].to(torch.float32)
@@ -326,7 +340,7 @@ def pack_hard_spheres_3d(
         ``field_origin + i * field_voxel_size``. Default None: the render
         canvas's own convention for a field at its resolution, voxel ``k`` at
         ``(k - n // 2) * field_voxel_size`` (that of
-        `~specter.crowding.insert_particles_into_micrograph`). A field
+        `~specter.arrays.insert_particles_into_micrograph`). A field
         max-pooled from the canvas by an integer factor is offset from that,
         and from the canvas centre whenever the factor does not divide the
         canvas; `..tomogram._helpers._allowed_region_exclusion_field` returns

@@ -5,22 +5,52 @@ and a few array utilities.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 
+import numpy as np
 import torch
-from scipy import constants as _sc
+
+# The water constants live in `specter.constants`, which `potential` imports
+# without importing `ice`; re-exported here for the ice generators.
+from ..constants import (  # noqa: F401
+    avogadro,
+    density_of_amorphous_ice,
+    molar_mass_of_water,
+    ndensity_of_amorphous_ice,
+)
 
 
-avogadro = _sc.Avogadro
-# The one ice density in the package. RandomIcemaker and GradientSKIcemaker
-# fill their boxes to it, so the bundled IceBank library is at it too (527,178
-# molecules per 256 A cube), and `potential.aperture_mfp_ice` reads it for its
-# number density. The LDA-80K MD frame the S(k) target is computed from is
-# slightly less dense, 0.932 g/cm3 (64,000 molecules in a 127.12 A cell).
-density_of_amorphous_ice = 0.94  # [g/cm3]
-molar_mass_of_water = 18.01528  # [g/mol]
-ndensity_of_amorphous_ice = (
-    density_of_amorphous_ice * avogadro / molar_mass_of_water * 1e-24
-)  # [particles / Å³]
+GridSize = int | Sequence[int] | np.ndarray | torch.Tensor
+"""An XY grid size: one number for a square grid, or ``(ny, nx)``."""
+
+
+def grid_yx(n: GridSize) -> tuple[int, int]:
+    """
+    Read an XY grid size given as one number or as a pair.
+
+    Parameters
+    ----------
+    n : int or sequence of int
+        Voxels along both axes, or ``(ny, nx)`` as a tuple, list, array or
+        tensor.
+
+    Returns
+    -------
+    tuple of int
+        ``(ny, nx)``.
+
+    Raises
+    ------
+    ValueError
+        If `n` is not one or two whole numbers.
+    """
+    values = np.asarray(n.cpu() if isinstance(n, torch.Tensor) else n).reshape(-1)
+    if values.size not in (1, 2) or not np.all(values == np.floor(values)):
+        raise ValueError(
+            f"a grid size is one whole number or a (ny, nx) pair, got {n!r}"
+        )
+    ny, nx = (int(values[0]), int(values[-1]))
+    return ny, nx
 
 
 def rfftn(array: torch.Tensor) -> torch.Tensor:

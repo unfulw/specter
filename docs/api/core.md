@@ -2,10 +2,6 @@
 
 Standalone top-level modules, outside any subpackage.
 
-## specter.microscope
-
-::: specter.microscope
-
 ## specter.detectors
 
 ::: specter.detectors
@@ -49,6 +45,10 @@ Standalone top-level modules, outside any subpackage.
 ## specter.nufft
 
 ::: specter.nufft
+
+## specter.fsc
+
+::: specter.fsc
 
 ## specter.filters
 

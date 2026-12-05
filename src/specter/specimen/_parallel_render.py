@@ -50,7 +50,7 @@ V = TypeVar("V")
 
 # build_pdb_cache_concurrently falls back to serial when the process pool is
 # not predicted to pay for itself. Spawn re-imports specter's whole dependency
-# chain, torch/lightning included, in every worker, and that startup is a fixed
+# chain, torch included, in every worker, and that startup is a fixed
 # cost the parsing has to earn back.
 #
 # A threshold on the NUMBER of unique sources is the wrong criterion: the cost
@@ -313,7 +313,8 @@ def _estimated_parse_seconds(
             if os.path.isfile(path):
                 try:
                     resolved = _resolve_monomer_library_path(monomer_library_path)
-                except Exception:
+                # A cost estimate must not fail on a monomer-library lookup; fall back to none.
+                except Exception:  # noqa: BLE001
                     resolved = None
                 parsed = _parsed_cache_path(
                     pdb_cache_dir, path, compute_atom_species, readd_hydrogens, resolved
@@ -416,13 +417,13 @@ def build_pdb_cache_concurrently(
     pdb_cache_dir : str
         Passed through to every `PDB(...)` call as `pdb_cache_dir`.
     max_workers : int
-        Number of PDB sources fetched/parsed concurrently. ``<= 1``, or
-        fewer than `_MIN_SOURCES_FOR_PROCESS_POOL` unique sources, skips
-        process-pool startup entirely and runs fully serially in-process --
-        matches the pre-parallel behaviour exactly for a trivially small
-        job, and avoids the measured net LOSS from paying spawn overhead
-        without enough work to amortize it (see that constant's own
-        comment for the numbers).
+        Number of PDB sources fetched/parsed concurrently. ``<= 1``, or a
+        job whose estimated parse work would not pay for the pool's spawn
+        cost (`_process_pool_is_worth_it`), skips process-pool startup
+        entirely and runs fully serially in-process. This avoids the
+        measured net LOSS from paying spawn overhead without enough work to
+        amortize it (see the comments on `_POOL_SPAWN_OVERHEAD_S` and
+        `_POOL_REQUIRED_MARGIN` for the numbers).
     on_result : callable, optional
         ``on_result(pdb_source)``, called once per unique INPUT source as
         soon as its `PDB` is available -- in COMPLETION order when the
@@ -432,6 +433,13 @@ def build_pdb_cache_concurrently(
         by its own source count still reaches the total. Meant for a
         caller-side progress tick; exceptions from it propagate
         immediately.
+    compute_atom_species : bool, optional
+        Passed through to every `PDB(...)` call; type each atom's bonded
+        species (required for Shtyrov). Default False.
+    readd_hydrogens : {"auto", True, False}, optional
+        Passed through to every `PDB(...)` call. Default ``"auto"``.
+    monomer_library_path : str, optional
+        Passed through to every `PDB(...)` call as `monomer_library_path`.
 
     Returns
     -------

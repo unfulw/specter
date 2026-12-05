@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from ._common_fields import (
     job_id_setting,
 )
+from .._defaults import LR_DECAY, SCHEDULER
 from ._field import help_of, setting
 from typing import Literal
 from specter.options import (
@@ -116,8 +117,15 @@ class ReconstructionConfig:
     epochs: int = setting(
         5, help="Number of passes over the particle stack.", check="positive"
     )
+    # The global batch: several devices split each batch between them and
+    # take the one-device step (see `ghostbuster._training`).
     batchsize: int = setting(
-        3, help="Particles per optimisation step.", check="positive"
+        3,
+        help=(
+            "Particles per optimisation step, over every device: several "
+            "devices split each batch between them."
+        ),
+        check="positive",
     )
     # What follows the Adam epochs in a gold run. "converged" minimises the
     # same loss plus a Wiener prior built from the Adam halves' FSC, by
@@ -139,6 +147,23 @@ class ReconstructionConfig:
         help="Conjugate-gradient iterations of the converged solve, per half.",
         check="positive",
     )
+    # Particles per forward pass of the converged solve; the solution does not
+    # depend on it. "auto" predicts the largest batch that fits in device
+    # memory from probes of a few small batches, before the first pass:
+    # cuFINUFFT allocates outside PyTorch, and a failed allocation there
+    # leaves the CUDA context unusable, so the batch cannot be found by
+    # halving after an out-of-memory error. Config-only, as the CLI flag
+    # takes an integer.
+    solver_batchsize: int | Literal["auto"] = setting(
+        "auto",
+        help=(
+            "Particles per forward pass of the converged solve. 'auto' (the "
+            "default) predicts the largest batch that fits in "
+            "device memory; an integer fixes it. The solution does not depend "
+            "on it."
+        ),
+        check="positive",
+    )
     # Volume learning rate. None freezes the volume, which is what refining
     # poses alone means.
     lr: float | None = setting(
@@ -150,10 +175,10 @@ class ReconstructionConfig:
         check="non_negative",
     )
     scheduler: Scheduler = setting(
-        "LambdaLR", help="Learning-rate schedule for the volume optimiser."
+        SCHEDULER, help="Learning-rate schedule for the volume optimiser."
     )
     lr_decay: float = setting(
-        0.1,
+        LR_DECAY,
         help=(
             "Decay rate for the LambdaLR schedule: multiplier = "
             "1 / (1 + lr_decay * sqrt(global_step)). Unused by other schedulers."
@@ -225,18 +250,39 @@ class ReconstructionConfig:
 
     # --- Compute ---
     # "cpu" | "cuda" | "cuda:N" | a bare GPU index | a comma-separated list of
-    # GPU indices ("0,1"), which trains across them via Lightning DDP.
+    # GPU indices ("0,1"), which trains data-parallel across them. A gold run
+    # first divides the list between its halves (A every other device from
+    # the first, B the rest), each half data-parallel across its share.
     device: str = setting(
         "cuda",
         help=(
             "cpu | cuda | cuda:N | a bare GPU index | a comma-separated "
-            "list of GPU indices (0,1), which trains across them via Lightning DDP "
-            "with gradients all-reduced every step."
+            "list of GPU indices (0,1), which trains and solves data-parallel "
+            "across them, one process each. A gold run divides the list "
+            "between its halves: A takes every other device from the first, "
+            "B the rest."
         ),
     )
     precision: str = setting(
         "16-mixed",
-        help="Lightning trainer precision, e.g. 16-mixed or 32. Forced to 32 on CPU.",
+        help="Training precision: 16-mixed, bf16-mixed or 32. Forced to 32 on CPU.",
+    )
+    # Gradient accumulation: the batch's particles go through the forward and
+    # backward this many at a time and the optimisers step once, which is the
+    # unsplit update to float rounding. Memory, not speed: a multislice
+    # gradient at a 300 box needs ~2 GB per particle. "auto" (the default)
+    # predicts the chunk from probes of a few small chunks on the first step,
+    # and halves on a PyTorch out-of-memory error; on the CPU it is the batch.
+    micro_batchsize: int | Literal["auto"] | None = setting(
+        "auto",
+        help=(
+            "Run each batch through the forward and backward this many "
+            "particles at a time, accumulating the gradient, and step once: "
+            "the same update in less device memory. 'auto' (the default) "
+            "predicts the largest chunk that fits in device memory; an "
+            "integer fixes it."
+        ),
+        check="positive",
     )
     num_workers: int = setting(
         0,
@@ -367,16 +413,17 @@ class ReconstructionConfig:
     # Defaults to rytov rather than the simulator's multislice: reconstruction
     # runs the forward model once per particle per step, and rytov is the
     # cheapest model that still carries curvature of the Ewald sphere.
-    scattering_model: Literal["multislice", "rytov", "firstborn", "projection"] = (
-        setting(
-            "rytov",
-            help=(
-                "Wave propagation model used by the forward pass. "
-                "rytov is the default here rather than multislice: the model runs once "
-                "per particle per step, and rytov is the cheapest one that still carries "
-                "Ewald-sphere curvature."
-            ),
-        )
+    scattering_model: Literal[
+        "multislice", "rytov", "firstborn", "projection", "ctf"
+    ] = setting(
+        "rytov",
+        help=(
+            "Wave propagation model used by the forward pass. "
+            "rytov is the default here rather than multislice: the model runs once "
+            "per particle per step, and rytov is the cheapest one that still carries "
+            "Ewald-sphere curvature. ctf is the linear weak-phase model on a flat "
+            "Ewald sphere, the forward model of a reconstruction without Ewald correction."
+        ),
     )
     ews_curvature_sign: EwaldSphereSign = setting(
         "negative",
@@ -412,13 +459,19 @@ class ReconstructionConfig:
         help="Hard frequency cutoff (1/Angstrom) applied to the simulated images.",
         check="non_negative",
     )
-    rotate_mode: PoseMode = setting(
-        "real",
+    # Unset pairs the mode with scattering_model (Propagation.rotation):
+    # surface for the single-scatter models, exact for multislice. Both
+    # carry pose gradients, so lr_R and lr_T keep the pairing.
+    rotate_mode: PoseMode | None = setting(
+        None,
         help=(
-            "How each particle's pose is applied. real/fourier: rotate the volume "
-            "with trilinear interpolation. surface: sample the unrotated volume's "
-            "transform on the posed Ewald surface, with no interpolation "
-            "(projection, firstborn, rytov and ctf only; no lr_R)."
+            "How each particle's pose is applied. Unset (the default) pairs it "
+            "with scattering_model: surface for projection, firstborn, rytov and "
+            "ctf, exact for multislice and kinematic; both refine rotations and "
+            "shifts. surface: sample the unrotated volume's transform on the "
+            "posed Ewald surface (single-scatter models only). exact: rotate it "
+            "through its transform at rotated frequencies. real/fourier: "
+            "trilinear interpolation."
         ),
     )
 

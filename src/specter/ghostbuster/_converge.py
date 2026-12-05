@@ -23,6 +23,14 @@ parabola through the loss on a random subset of particles. The
 preconditioner is ``1 / (W(k) + lambda(k))``, radial, so it commutes with
 the point-group and band-limit projections.
 
+Every quantity the solve takes from the particles (the gradient, the loss,
+the curvature probes and the line search's loss changes) is a sum over
+them, so it shards: on several devices (`solve_on_devices`) each rank sums
+its contiguous share of the particles against its own replica of the map,
+the shares are all-reduced, and every rank takes the same conjugate-gradient
+step from the same sums. The result is the one-device solve's to float
+rounding, since only the order of the summation changes.
+
 References
 ----------
 .. [1] Scheres, S. H. W. (2012). RELION: Implementation of a Bayesian
@@ -32,20 +40,25 @@ References
 
 from __future__ import annotations
 
-import math
+import logging
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from torch.func import functional_call
 
 from specter import logger
 
 from .. import nufft
+from ..fft import frequency_shells
 from ..symmetries import apply_symmetry
 from ._helpers import _apply_kmask_inplace
+from ._memory import BatchPrediction, predict_batchsize
+from ._resolution import spherical_mask, unfilter
+from ._training import run_on_ranks
 
 if TYPE_CHECKING:
     from ._reconstructor import Reconstructor
@@ -54,525 +67,42 @@ if TYPE_CHECKING:
 #: gradient pass. See `specter.nufft.adjoint_tolerance`.
 ADJOINT_TOLERANCE = 1e-4
 
-#: FSC is clipped to this range before it becomes an SSNR, so the prior is
-#: finite where the halves agree perfectly and bounded where they do not.
-FSC_CLIP = (1e-3, 0.999)
+#: Map-sized float32 tensors an iteration keeps alive through its line search
+#: beyond the map itself: this and the previous iteration's ``g``, ``z`` and
+#: ``d``, the move ``d_map``, and the prior weight and preconditioner (half
+#: spectra, one between them). The batch-size probe holds as many, since they
+#: do not exist yet when it runs.
+_HELD_VOLUMES = 8
+
+#: The ``"auto"`` batch size on the CPU, where there is no device to probe.
+_CPU_BATCHSIZE = 128
 
 
-def frequency_shells(
-    n: int, device: torch.device | str = "cpu"
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Radius, shell index and Hermitian weight of every half-spectrum voxel.
-
-    Parameters
-    ----------
-    n : int
-        Box size of a cubic volume.
-    device : torch.device or str
-        Device of the returned grids.
-
-    Returns
-    -------
-    radius : torch.Tensor
-        ``|k|`` in voxels of the Fourier grid, shape ``(n, n, n // 2 + 1)``.
-    shell : torch.Tensor
-        ``round(radius)``, clamped to ``n // 2``, as int64.
-    weight : torch.Tensor
-        2 for the columns the half spectrum stands in for twice, else 1, so
-        a weighted sum over it is the sum over the full spectrum.
-    """
-    fz = torch.fft.fftfreq(n, device=device)
-    fx = torch.fft.rfftfreq(n, device=device)
-    radius = (
-        torch.sqrt(
-            fx[None, None] ** 2 + fz[None, :, None] ** 2 + fz[:, None, None] ** 2
-        )
-        * n
-    )
-    shell = torch.round(radius).long().clamp(max=n // 2)
-    weight = torch.full_like(radius, 2.0)
-    weight[..., 0] = 1.0
-    if n % 2 == 0:
-        weight[..., -1] = 1.0
-    return radius, shell, weight
-
-
-def _shell_sum(
-    x: torch.Tensor, shell: torch.Tensor, weight: torch.Tensor
-) -> torch.Tensor:
-    n_shells = int(shell.max()) + 1
-    out = torch.zeros(n_shells, device=x.device, dtype=x.dtype)
-    return out.index_add_(0, shell.flatten(), (x * weight).flatten())
-
-
-def masked_fsc(
-    a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor | None = None
-) -> np.ndarray:
-    """
-    Fourier shell correlation of two volumes, after an optional mask.
-
-    Parameters
-    ----------
-    a, b : torch.Tensor
-        Cubic volumes, shape ``(n, n, n)``.
-    mask : torch.Tensor, optional
-        Multiplied into both volumes first.
-
-    Returns
-    -------
-    numpy.ndarray
-        FSC per shell of one Fourier voxel, ``n // 2 + 1`` values.
-    """
-    if mask is not None:
-        a, b = a * mask, b * mask
-    _, shell, weight = frequency_shells(a.shape[-1], a.device)
-    fa, fb = torch.fft.rfftn(a), torch.fft.rfftn(b)
-    num = _shell_sum((fa * fb.conj()).real, shell, weight)
-    den = torch.sqrt(
-        _shell_sum(fa.abs() ** 2, shell, weight)
-        * _shell_sum(fb.abs() ** 2, shell, weight)
-    )
-    return (num / den.clamp(min=torch.finfo(den.dtype).tiny)).cpu().numpy()
-
-
-def ssnr_from_fsc(fsc: np.ndarray, smooth: int = 5) -> np.ndarray:
-    """
-    The signal-to-noise ratio of one half-map, ``FSC / (1 - FSC)``.
-
-    The FSC is first averaged over `smooth` neighbouring shells and made
-    non-increasing with resolution. Where it hovers near zero, shell-to-shell
-    noise would otherwise change the prior by an order of magnitude or more
-    between neighbouring shells; the exact point-group average mixes
-    neighbouring shells slightly, and those jumps then dominate the
-    problem's conditioning (on EMPIAR-12391 every step of the top band ran
-    at a quarter of its length). They carry no information about the map.
-
-    Parameters
-    ----------
-    fsc : numpy.ndarray
-        Half-map FSC per shell.
-    smooth : int
-        Width of the running mean, in shells; 1 leaves the FSC as it is.
-
-    Returns
-    -------
-    numpy.ndarray
-        SSNR per shell, from the smoothed FSC clipped to `FSC_CLIP`.
-    """
-    f = np.asarray(fsc, dtype=np.float64)
-    if smooth > 1:
-        pad = smooth // 2
-        f = np.asarray(
-            np.convolve(np.pad(f, pad, mode="edge"), np.ones(smooth) / smooth, "valid"),
-            dtype=np.float64,
-        )
-    f = np.clip(np.minimum.accumulate(f), *FSC_CLIP)
-    return f / (1.0 - f)
-
-
-def unfilter(volume: torch.Tensor, ssnr: np.ndarray | torch.Tensor) -> torch.Tensor:
-    """
-    Undo the Wiener filter the prior applies: multiply by ``1 + 1 / SSNR(k)``.
-
-    Parameters
-    ----------
-    volume : torch.Tensor
-        A solution of the regularised problem, shape ``(n, n, n)``.
-    ssnr : array_like
-        The SSNR per shell the prior was built from.
-
-    Returns
-    -------
-    torch.Tensor
-        The unfiltered map: what the data determine at each frequency, with
-        the noise the prior suppressed put back.
-    """
-    _, shell, _ = frequency_shells(volume.shape[-1], volume.device)
-    factor = (
-        1.0
-        + 1.0
-        / torch.as_tensor(np.asarray(ssnr), dtype=volume.dtype, device=volume.device)[
-            shell
-        ]
-    )
-    return torch.fft.irfftn(torch.fft.rfftn(volume) * factor, s=volume.shape)
-
-
-def fsc_crossing(fsc: np.ndarray, threshold: float = 0.143) -> float:
-    """
-    The shell, interpolated, where an FSC first falls below `threshold`.
-
-    Parameters
-    ----------
-    fsc : numpy.ndarray
-        FSC per shell.
-    threshold : float
-        Crossing level.
-
-    Returns
-    -------
-    float
-        Shell index (Fourier voxels); the last shell when it never falls below.
-    """
-    below = np.nonzero(fsc[1:] < threshold)[0]
-    if len(below) == 0:
-        return float(len(fsc) - 1)
-    i = int(below[0]) + 1
-    return (i - 1) + (fsc[i - 1] - threshold) / (fsc[i - 1] - fsc[i])
-
-
-def spherical_mask(n: int, inner: float = 0.85, outer: float = 0.99) -> torch.Tensor:
-    """A soft sphere: 1 inside `inner`, cosine to 0 at `outer`, as fractions of half the box."""
-    r = torch.arange(n, dtype=torch.float32) - n // 2
-    radius = torch.sqrt(
-        r[:, None, None] ** 2 + r[None, :, None] ** 2 + r[None, None] ** 2
-    ) / (n / 2)
-    edge = ((radius - inner) / (outer - inner)).clamp(0.0, 1.0)
-    return 0.5 * (1.0 + torch.cos(math.pi * edge))
-
-
-def _phase_randomised(
-    volume: torch.Tensor, start_shell: int, generator: torch.Generator
-) -> torch.Tensor:
-    """`volume` with the phases beyond `start_shell` replaced by random ones."""
-    _, shell, _ = frequency_shells(volume.shape[-1], volume.device)
-    noise = torch.randn(volume.shape, generator=generator).to(volume.device)
-    phase = torch.fft.rfftn(noise)
-    phase = phase / phase.abs().clamp(min=1e-30)
-    f = torch.fft.rfftn(volume)
-    f = torch.where(shell > start_shell, f.abs() * phase, f)
-    return torch.fft.irfftn(f, s=volume.shape)
-
-
-def noise_substituted_fsc(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    mask: torch.Tensor,
-    start_shell: int,
-    seed: int = 0,
-) -> np.ndarray:
-    """
-    The masked FSC corrected for the correlation the mask itself introduces.
-
-    Both half-maps have their phases randomised beyond `start_shell`, so any
-    correlation the mask leaves between the randomised halves is the mask's
-    own; ``(FSC_t - FSC_n) / (1 - FSC_n)`` removes it (Chen et al. 2013).
-
-    Parameters
-    ----------
-    a, b : torch.Tensor
-        Half-maps.
-    mask : torch.Tensor
-        The mask under test.
-    start_shell : int
-        Shells up to this one keep their phases.
-    seed : int
-        Seeds the random phases.
-
-    Returns
-    -------
-    numpy.ndarray
-        Corrected FSC per shell; equal to the masked FSC up to `start_shell`.
-    """
-    generator = torch.Generator().manual_seed(seed)
-    fsc_t = masked_fsc(a, b, mask)
-    fsc_n = masked_fsc(
-        _phase_randomised(a, start_shell, generator),
-        _phase_randomised(b, start_shell, generator),
-        mask,
-    )
-    corrected = (fsc_t - fsc_n) / np.clip(1.0 - fsc_n, 1e-6, None)
-    corrected[: start_shell + 1] = fsc_t[: start_shell + 1]
-    return corrected
-
-
-def _noise_start_shell(fsc_sphere: np.ndarray, n: int) -> int:
-    """The shell beyond which phases are randomised: where the FSC inside a
-    soft sphere first falls below 0.8 (Chen et al. 2013 randomise from well
-    inside the region the halves agree on)."""
-    below = np.nonzero(fsc_sphere[1:] < 0.8)[0]
-    return int(below[0]) if len(below) else n // 4
-
-
-def mask_check(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    mask: torch.Tensor,
-    voxel_size: float,
-    max_shell_gap: float = 2.0,
-) -> dict[str, Any]:
-    """
-    Whether `mask` is too tight for two half-maps: the noise-substituted FSC.
-
-    CryoSPARC's "corrected" FSC: both halves have their phases randomised
-    beyond the shell where their FSC inside a soft sphere falls below 0.8,
-    and what the mask still correlates there is its own doing and is
-    removed (Chen et al. 2013). A mask is reported too tight when the
-    masked FSC crosses 0.143 more than `max_shell_gap` shells beyond the
-    corrected one.
-
-    Parameters
-    ----------
-    a, b : torch.Tensor
-        Half-maps, ``(n, n, n)``.
-    mask : torch.Tensor
-        The mask, on the same grid.
-    voxel_size : float
-        Voxel size in Å.
-    max_shell_gap : float
-        Largest gap, in Fourier shells, between the two crossings.
-
-    Returns
-    -------
-    dict
-        ``masked_resolution`` and ``corrected_resolution`` (Å), ``shell_gap``,
-        ``too_tight``, and the ``corrected_fsc`` per shell.
-    """
-    n = a.shape[-1]
-    mask = mask.to(a.device, a.dtype)
-    start = _noise_start_shell(masked_fsc(a, b, spherical_mask(n).to(a.device)), n)
-    masked = masked_fsc(a, b, mask)
-    corrected = noise_substituted_fsc(a, b, mask, start)
-    masked_shell, corrected_shell = fsc_crossing(masked), fsc_crossing(corrected)
-
-    def angstrom(shell: float) -> float:
-        return round(n * voxel_size / max(shell, 1.0), 4)
-
-    gap = float(masked_shell - corrected_shell)
-    return dict(
-        masked_resolution=angstrom(masked_shell),
-        corrected_resolution=angstrom(corrected_shell),
-        shell_gap=round(gap, 2),
-        too_tight=bool(gap > max_shell_gap),
-        corrected_fsc=corrected,
+def out_of_memory(error: BaseException) -> bool:
+    """Whether `error` is a device allocation failure, PyTorch's or cuFINUFFT's."""
+    if isinstance(error, torch.cuda.OutOfMemoryError):
+        return True
+    message = str(error)
+    return isinstance(error, RuntimeError) and (
+        "out of memory" in message or "non-uniform points" in message
     )
 
 
-def resolution_mask(
-    distance: np.ndarray, near: float, far: float, device: torch.device | str = "cpu"
-) -> torch.Tensor:
+def _log_memory(device: torch.device, stage: str) -> None:
     """
-    A soft mask from a distance map: 1 within `near`, a cosine edge to 0 at `far`.
+    Log device memory at debug level: the driver's view and torch's.
 
-    Parameters
-    ----------
-    distance : numpy.ndarray
-        Distance in Å of every voxel from the thresholded region.
-    near, far : float
-        Distances in Å where the mask leaves 1 and reaches 0.
-    device : torch.device or str
-        Device of the returned mask.
-
-    Returns
-    -------
-    torch.Tensor
-        Mask in [0, 1].
+    ``torch.cuda.mem_get_info`` is the only one of the three that sees
+    cuFINUFFT's plans, which allocate outside torch's caching allocator.
     """
-    edge = np.clip((distance - near) / (far - near), 0.0, 1.0)
-    return torch.as_tensor(
-        0.5 * (1.0 + np.cos(np.pi * edge)), dtype=torch.float32, device=device
+    if device.type != "cuda" or not logger.isEnabledFor(logging.DEBUG):
+        return
+    free, total = torch.cuda.mem_get_info(device)
+    logger.debug(
+        f"memory {stage}: device {(total - free) / 2**30:.2f}/{total / 2**30:.2f} GiB "
+        f"used, torch {torch.cuda.memory_allocated(device) / 2**30:.2f} GiB "
+        f"allocated, {torch.cuda.memory_reserved(device) / 2**30:.2f} GiB reserved"
     )
-
-
-def _distance_from_density(
-    a: torch.Tensor, b: torch.Tensor, voxel_size: float, threshold: float
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Distance in Å from the region where two half-maps' density is high.
-
-    The half-map mean is weighted by the halves' FSC inside a soft sphere (a
-    Wiener-like low-pass that keeps what the halves agree on), and
-    thresholded at `threshold` times its maximum. Returns the distance map
-    and that spherical-mask FSC.
-    """
-    from scipy.ndimage import distance_transform_edt
-
-    n = a.shape[-1]
-    fsc_sphere = masked_fsc(a, b, spherical_mask(n).to(a.device))
-    _, shell, _ = frequency_shells(n, a.device)
-    weight = torch.as_tensor(
-        np.clip(fsc_sphere, 0.0, 1.0), dtype=torch.float32, device=a.device
-    )[shell]
-    average = torch.fft.irfftn(torch.fft.rfftn(0.5 * (a + b)) * weight, s=a.shape)
-    inside = (average > threshold * average.max()).cpu().numpy()
-    return distance_transform_edt(~inside) * voxel_size, fsc_sphere
-
-
-def _distance_from_shared_signal(
-    a: torch.Tensor, b: torch.Tensor, voxel_size: float, threshold: float
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Distance in Å from where two half-maps share signal near their resolution.
-
-    Both halves are band-passed to ``2 r`` to ``r`` (``r`` their FSC = 0.143
-    resolution inside a soft sphere), multiplied, and the product smoothed
-    over ``3 r``: noise, independent between the halves, averages out, and
-    what remains is signal both carry at high resolution. Thresholded at
-    `threshold` times its maximum. Density that is there at low resolution
-    but disordered at high resolution, such as a capsid's packaged genome,
-    is left out, so the FSC measured inside the mask is the ordered
-    structure's. Returns the distance map and the spherical-mask FSC.
-    """
-    from scipy.ndimage import distance_transform_edt
-
-    n = a.shape[-1]
-    fsc_sphere = masked_fsc(a, b, spherical_mask(n).to(a.device))
-    r = n * voxel_size / max(fsc_crossing(fsc_sphere), 1.0)
-    k = torch.fft.fftfreq(n, d=voxel_size, device=a.device)
-    kr = torch.fft.rfftfreq(n, d=voxel_size, device=a.device)
-    kk = torch.sqrt(k[:, None, None] ** 2 + k[None, :, None] ** 2 + kr[None, None] ** 2)
-    band = ((kk >= 1 / (2 * r)) & (kk < 1 / r)).float()
-    fa = torch.fft.irfftn(torch.fft.rfftn(a) * band, s=a.shape)
-    fb = torch.fft.irfftn(torch.fft.rfftn(b) * band, s=a.shape)
-    smooth = torch.exp(-2 * (math.pi * 3 * r * kk) ** 2)
-    shared = torch.fft.irfftn(torch.fft.rfftn(fa * fb) * smooth, s=a.shape)
-    inside = (shared > threshold * shared.max()).cpu().numpy()
-    return distance_transform_edt(~inside) * voxel_size, fsc_sphere
-
-
-def support_mask(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    voxel_size: float,
-    threshold: float = 0.2,
-    near_multiplier: float = 2.0,
-    far_multiplier: float = 5.0,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """
-    The soft mask the solved map is confined to, from two half-maps.
-
-    CryoSPARC's refinement ("dynamic") mask with its defaults: the
-    FSC-weighted half-map mean thresholded at 0.2 of its maximum, 1 within
-    ``2 r`` of that region and a cosine to 0 at ``5 r``, ``r`` the halves'
-    FSC = 0.143 resolution inside a soft sphere. Looser than the resolution
-    mask by design: it only has to keep noise from growing in the solvent.
-
-    Parameters
-    ----------
-    a, b : torch.Tensor
-        Half-maps, ``(n, n, n)``.
-    voxel_size : float
-        Voxel size in Å.
-    threshold, near_multiplier, far_multiplier : float
-        As in CryoSPARC's dynamic refinement mask.
-
-    Returns
-    -------
-    mask : torch.Tensor
-        Mask in [0, 1].
-    info : dict
-        ``near`` and ``far`` in Å.
-    """
-    n = a.shape[-1]
-    distance, fsc_sphere = _distance_from_density(a, b, voxel_size, threshold)
-    r = n * voxel_size / max(fsc_crossing(fsc_sphere), 1.0)
-    near, far = near_multiplier * r, far_multiplier * r
-    return resolution_mask(distance, near, far, a.device), dict(
-        near=float(near), far=float(far)
-    )
-
-
-def auto_mask(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    voxel_size: float,
-    threshold: float = 0.5,
-    near_multiplier: float = 2.0,
-    far_multiplier: float = 5.0,
-    step: float = 0.125,
-    max_shell_gap: float = 2.0,
-) -> tuple[torch.Tensor, dict[str, Any]]:
-    """
-    A mask around the ordered structure in two half-maps, tightened while the FSC allows it.
-
-    The region is where the halves share signal near their resolution (see
-    `_distance_from_shared_signal`), thresholded at `threshold` times that
-    map's maximum, rather than where they have density: the prior's SSNR is
-    then the ordered structure's, which a density mask dilutes with anything
-    dense but disordered (on EMPIAR-10083 the packaged genome took the SSNR
-    to 0.54 times a protein-shell mask's; with this map it is 1.16, and
-    0.89-1.10 times CryoSPARC's own masks on EMPIAR-13202, 10551 and 12391).
-    The edge and its tightening follow CryoSPARC's resolution mask (its
-    "dynamic masking" guide, v5): the mask is 1 within ``near_multiplier *
-    r`` of the region and falls along a cosine to 0 at ``far_multiplier *
-    r``. ``r`` starts at the spherically masked
-    FSC = 0.143 resolution and drops by `step` Å at a time until ``near``
-    reaches ``2 * voxel_size + 0.25`` Å. The mask returned is the tightest
-    whose FSC crosses 0.143 within `max_shell_gap` shells of its
-    noise-substituted FSC (Chen et al. 2013), that is the tightest that does
-    not yet correlate the halves by itself. Every step is tried rather than
-    stopping at the first that fails: an FSC that hovers near 0.143 moves its
-    crossing by several shells between neighbouring masks, which one failed
-    step would mistake for mask-induced correlation.
-
-    Parameters
-    ----------
-    a, b : torch.Tensor
-        Half-maps, ``(n, n, n)``.
-    voxel_size : float
-        Voxel size in Å.
-    threshold : float
-        Fraction of the weighted average's maximum that counts as inside.
-    near_multiplier, far_multiplier : float
-        The mask's flat extent and outer edge, in units of ``r``.
-    step : float
-        Decrease of ``r`` per tightening step, Å.
-    max_shell_gap : float
-        Largest allowed gap, in shells, between the masked and the
-        noise-substituted FSC's 0.143 crossings.
-
-    Returns
-    -------
-    mask : torch.Tensor
-        Mask in [0, 1].
-    info : dict
-        ``near`` and ``far`` (Å), the masked and corrected crossings, and the
-        number of tightening steps.
-
-    References
-    ----------
-    .. [1] Chen, S., McMullan, G., Faruqi, A. R., Murshudov, G. N., Short,
-       J. M., Scheres, S. H. W., & Henderson, R. (2013). High-resolution
-       noise substitution to measure overfitting and validate resolution in
-       3D structure determination by single particle electron
-       cryomicroscopy. *Ultramicroscopy*, 135, 24–35.
-       https://doi.org/10.1016/j.ultramic.2013.06.004
-    """
-    n = a.shape[-1]
-    distance, fsc_sphere = _distance_from_shared_signal(a, b, voxel_size, threshold)
-    resolution = n * voxel_size / max(fsc_crossing(fsc_sphere), 1.0)
-    start_shell = _noise_start_shell(fsc_sphere, n)
-    floor = 2 * voxel_size + 0.25
-
-    best: tuple[torch.Tensor, dict[str, Any]] | None = None
-    r = resolution
-    steps = 0
-    while near_multiplier * r >= floor:
-        near, far = near_multiplier * r, far_multiplier * r
-        mask = resolution_mask(distance, near, far, a.device)
-        masked = fsc_crossing(masked_fsc(a, b, mask))
-        corrected = fsc_crossing(noise_substituted_fsc(a, b, mask, start_shell))
-        if best is None or masked - corrected <= max_shell_gap:
-            best = (
-                mask,
-                dict(
-                    near=round(float(near), 3),
-                    far=round(float(far), 3),
-                    masked_shell=round(float(masked), 2),
-                    corrected_shell=round(float(corrected), 2),
-                    steps=steps,
-                ),
-            )
-        r -= step
-        steps += 1
-    if best is None:
-        near, far = near_multiplier * resolution, far_multiplier * resolution
-        best = (
-            resolution_mask(distance, near, far, a.device),
-            dict(near=float(near), far=float(far), steps=0),
-        )
-    return best
 
 
 @dataclass
@@ -590,14 +120,11 @@ class SolveResult:
         One entry per iteration: objective, step length, seconds.
     info : dict
         Batch size, particle counts and setup timings.
-    absorption : torch.Tensor or None
-        The absorption map W, when the solver was asked for one.
     """
 
     volume: torch.Tensor
     unfiltered: torch.Tensor
     log: list[dict[str, Any]] = field(default_factory=list)
-    absorption: torch.Tensor | None = None
     info: dict[str, Any] = field(default_factory=dict)
 
 
@@ -616,43 +143,31 @@ class ConvergedSolver:
     ssnr : numpy.ndarray
         Half-map SSNR per Fourier shell, ``n // 2 + 1`` values (see
         `ssnr_from_fsc`).
-    batchsize : int
-        Largest number of particles per forward pass. Halved until a pass
-        fits in device memory; the result does not depend on it, since
-        every iteration sums over every particle.
+    batchsize : int or "auto"
+        Particles per forward pass. ``"auto"`` (the default) predicts the
+        largest batch that fits in device memory from the measured peak of
+        an iteration's work at a few small batch sizes (`predict_batchsize`);
+        on the CPU it is 128. The result does not depend on it, since every
+        iteration sums over every particle.
     line_search_fraction : float
         Fraction of particles the step length is refined on.
     seed : int
         Seeds the probes and line-search subsets.
     label : str
         Prefixed to progress messages, e.g. the half-set's name.
-    absorption_resolution : float, optional
-        Also solve for an absorption map W, band-limited to this resolution
-        in Å, added to the amplitude contrast's absorption: the model sees
-        ``V (sqrt(1 - a^2) + i a) + i W``. W carries a weak ridge prior, a
-        thousandth of its typical data curvature, and the point-group
-        symmetry, and starts at zero, so the solve starts at the starting
-        map's own model. The solver applies the amplitude contrast itself,
-        so `model`'s must be 0.
-    noise_weighting : bool
-        Weight the data term by the inverse noise power per image frequency
-        shell, ``1 / sigma^2(k)``, measured once from the residuals of the
-        starting map on 2% of the particles: the likelihood of noise that is
-        Gaussian but not white, as CryoSPARC and RELION fit it. Plain squared
-        error assumes white noise; on EMPIAR-10083 the residual power falls
-        40-fold from 20 to 3.1 Å.
-    support : torch.Tensor, optional
-        A soft mask, ``(n, n, n)``, the map is confined to: the model sees
-        ``support * S(U)``. Without it the solvent, which no prior that
-        depends on resolution alone can tell from the particle, collects
-        noise as the solve converges (on EMPIAR-10083 the 3.6-2.9 Å solvent
-        noise grew to 1.8 times an Adam map's, and kept growing). See
-        `support_mask`.
-    amplitude_contrast : float
-        ``a`` above: the amplitude contrast the data were fitted with, when
-        an absorption map is solved for. Kept rather than replaced by W:
-        W is band-limited, and dropping ``a`` changes the transfer at every
-        resolution above W's band, which cost EMPIAR-10083 its top band.
+    probe_support : torch.Tensor, optional
+        Real-space weight ``(n, n, n)`` the curvature probes are drawn
+        inside. Default: the model's own window when it applies one to the
+        map (``model.support``, under ``rotate_mode="exact"`` or ``"surface"``), else the
+        inscribed soft sphere (`spherical_mask`), the region every pose of a
+        real-space rotation keeps in the box. Pass ones for the whole box.
+    distributed : bool
+        Solve as one rank of the default process group, which must be
+        initialised: every rank constructs a solver with the same arguments,
+        on its own device, and calls `solve` together. Each pass over
+        particles covers this rank's share of them and is summed across the
+        ranks; ``batchsize="auto"`` is predicted per device, for its share.
+        `solve_on_devices` sets this up. Default False.
 
     Notes
     -----
@@ -662,6 +177,15 @@ class ConvergedSolver:
     where one band average is too coarse a preconditioner, are measured one
     shell at a time on 2% of the particles; that measurement enters the
     preconditioner only, never the prior.
+
+    The probes are confined to `probe_support`. ``W`` is per unit norm, so a
+    probe with energy where the data cannot see it reads low by that energy's
+    share: a forward model that windows the map to its inscribed sphere
+    before rotating sees 41-46% of a whole-box probe (boxes of 300-560), and
+    a whole-box ``W`` made its prior 2.2-2.4x too weak, which overfitted
+    EMPIAR-12391 at 4-1.75 A (held-out +0.15 nats/particle against Rytov;
+    -0.86 with the prior corrected). Inside the support the probe sees what
+    the map can hold, for Fourier-sampled and real-space models alike.
     """
 
     def __init__(
@@ -669,22 +193,33 @@ class ConvergedSolver:
         model: Reconstructor,
         images: torch.Tensor,
         ssnr: np.ndarray,
-        batchsize: int = 128,
+        batchsize: int | Literal["auto"] = "auto",
         line_search_fraction: float = 0.05,
         seed: int = 0,
         label: str = "",
-        absorption_resolution: float | None = None,
-        amplitude_contrast: float = 0.0,
-        support: torch.Tensor | None = None,
-        noise_weighting: bool = False,
+        probe_support: torch.Tensor | None = None,
+        distributed: bool = False,
     ) -> None:
         self.model = model.eval()
+        self.rank = dist.get_rank() if distributed else 0
+        self.world_size = dist.get_world_size() if distributed else 1
         self.images = images
         self.device = model.V.device
         self.n_particles = len(images)
         self.n = int(model.V.shape[-1])
         self.level = float(model.dose_per_angstrom * model.voxel_size**2)
-        self.batchsize = batchsize
+        if batchsize != "auto" and (
+            not isinstance(batchsize, int)
+            or isinstance(batchsize, bool)
+            or batchsize < 1
+        ):
+            raise ValueError(
+                f"batchsize={batchsize!r} must be a positive integer or 'auto'"
+            )
+        self._requested_batchsize = batchsize
+        self.batchsize = self.n_particles if batchsize == "auto" else batchsize
+        #: The memory probe behind an ``"auto"`` batch size, once `solve` has run.
+        self.batch_prediction: BatchPrediction | None = None
         self.line_search_fraction = line_search_fraction
         self.seed = seed
         self._tag = f"converged solver{f' ({label})' if label else ''}"
@@ -695,99 +230,77 @@ class ConvergedSolver:
                 f"ssnr has {len(self.ssnr)} shells; a {self.n}^3 volume has {self.n // 2 + 1}"
             )
         self._kmask_half = model._kmask_half()
-        self.absorption_resolution = absorption_resolution
-        self.amplitude_contrast = amplitude_contrast
-        self.support = (
-            None if support is None else support.to(self.device, torch.float32)
-        )
-        self.noise_weighting = noise_weighting
-        #: ``1 / sigma(k)`` on the images' half spectrum, normalised to a
-        #: mean square of 1; None for white noise.
-        self._whitening: torch.Tensor | None = None
-        self._wband: torch.Tensor | None = None
-        if absorption_resolution is not None:
-            if model.propagation.alpha != 0:
-                raise ValueError(
-                    "an absorption map replaces the amplitude contrast: build the "
-                    f"model with alpha = 0, not {model.propagation.alpha}"
-                )
-            if model.propagation.rotate_mode != "surface":
-                raise ValueError(
-                    "an absorption map needs rotate_mode='surface', which samples a "
-                    "complex potential's transform"
-                )
-            #: W's band limit on the half spectrum, in Fourier voxels.
-            cutoff = self.n * float(model.voxel_size) / absorption_resolution
-            self._wband = (self.radius <= cutoff).float()
-        self.channels = 1 if absorption_resolution is None else 2
+        window = getattr(model, "support", None)
+        support = probe_support
+        if support is None:
+            support = spherical_mask(self.n) if window is None else window
+        #: The window the model applies to the map, which the result is given in.
+        self.window = None if window is None else window.to(self.device, torch.float32)
+        if tuple(support.shape) != (self.n,) * 3:
+            raise ValueError(
+                f"probe_support has shape {tuple(support.shape)}; the map is {self.n}^3"
+            )
+        self.probe_support = support.to(self.device, torch.float32)
+
+    # ------------------------------------------------------------------
+    # Ranks: which particles are this rank's, and agreeing on the rest
+
+    def _shard(self, idx: torch.Tensor) -> torch.Tensor:
+        """This rank's contiguous share of `idx`, sizes equal to within one."""
+        if self.world_size == 1:
+            return idx
+        return idx.tensor_split(self.world_size)[self.rank]
+
+    def _sum(self, values: torch.Tensor) -> torch.Tensor:
+        """`values` summed over the ranks, in place."""
+        if self.world_size > 1:
+            dist.all_reduce(values)
+        return values
+
+    def _sum_floats(self, values: list[float]) -> list[float]:
+        """Scalars summed over the ranks, in float64."""
+        if self.world_size == 1:
+            return values
+        t = torch.tensor(values, dtype=torch.float64, device=self.device)
+        return [float(v) for v in self._sum(t)]
+
+    def _sync(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Rank 0's `x`, on every rank.
+
+        The ranks compute every map-sized quantity redundantly from summed
+        inputs, so they already agree to the last bit wherever the kernels
+        are deterministic; the exact point-group average spreads through a
+        NUFFT with atomic adds, which is not. The map and each search
+        direction are taken from rank 0 before the particles see them, so
+        every rank's share is a share of the same sum.
+        """
+        if self.world_size > 1:
+            dist.broadcast(x, src=0)
+        return x
+
+    def _agree(self, value: float) -> float:
+        """
+        Rank 0's `value`, on every rank.
+
+        For the scalars the solve branches on: ranks that disagreed by
+        rounding on the sign of a slope would take different branches and
+        then wait on different collectives.
+        """
+        if self.world_size == 1:
+            return value
+        t = torch.tensor([value], dtype=torch.float64, device=self.device)
+        dist.broadcast(t, src=0)
+        return float(t)
 
     # ------------------------------------------------------------------
     # The forward model and the passes over particles
 
-    def _predict(self, idx: torch.Tensor, X: torch.Tensor) -> torch.Tensor:
-        """The predicted images of state `X`: channel 0 the map V, and channel
-        1, when present, the absorption map W, added to the amplitude
-        contrast's own: ``V (sqrt(1 - a^2) + i a) + i W``."""
-        if X.ndim == 3:
-            V = X
-        elif self.channels == 1:
-            V = X[0]
-        else:
-            a = self.amplitude_contrast
-            V = torch.complex(math.sqrt(1 - a**2) * X[0], a * X[0] + X[1])
+    def _predict(self, idx: torch.Tensor, V: torch.Tensor) -> torch.Tensor:
+        """The predicted images of map `V`, with the per-particle scale."""
         f = functional_call(self.model, {"V": V}, (idx,))
         scale = self.model.scale[idx][:, None, None]
         return self.level + scale * (f - self.level)
-
-    def _whiten(self, x: torch.Tensor) -> torch.Tensor:
-        """Images (or residuals) times ``1 / sigma(k)``; unchanged for white noise."""
-        if self._whitening is None:
-            return x
-        return torch.fft.irfft2(torch.fft.rfft2(x) * self._whitening, s=x.shape[-2:])
-
-    def _image_rings(self) -> torch.Tensor:
-        n = self.images.shape[-1]
-        f = torch.fft.fftfreq(n, device=self.device)
-        fr = torch.fft.rfftfreq(n, device=self.device)
-        radius = torch.sqrt(f[:, None] ** 2 + fr[None] ** 2) * n
-        return torch.round(radius).long().clamp(max=n // 2)
-
-    def estimate_noise(self, V: torch.Tensor) -> np.ndarray:
-        """The residual power per image ring at `V` (see `_estimate_noise_pass`)."""
-        result: np.ndarray = self._retrying(lambda: self._estimate_noise_pass(V))
-        return result
-
-    @torch.no_grad()
-    def _estimate_noise_pass(self, V: torch.Tensor) -> np.ndarray:
-        """
-        The residual power per image frequency ring at `V`, and the whitening it implies.
-
-        Measured on 2% of the particles (256 to 4096); sets the weighting the
-        data term uses from then on. Returns sigma^2 per ring.
-        """
-        cpu_gen = torch.Generator().manual_seed(self.seed + 4)
-        idx = self._subset(0.02, 256, 4096, cpu_gen)
-        ring = self._image_rings()
-        n_rings = int(ring.max()) + 1
-        power = torch.zeros(n_rings, device=self.device, dtype=torch.float64)
-        count = torch.zeros(n_rings, device=self.device, dtype=torch.float64)
-        count.index_add_(
-            0, ring.flatten(), torch.ones_like(ring, dtype=torch.float64).flatten()
-        )
-        for b in self._batches(idx):
-            r = self._predict(b, V) - self._batch_images(b)
-            p = torch.fft.rfft2(r).abs().pow(2).double().sum(0)
-            power.index_add_(0, ring.flatten(), p.flatten())
-        sigma2 = (power / (count * len(idx))).clamp(min=1e-30)
-        weight = sigma2.rsqrt()[ring].float()
-        # Mean square 1 over the full spectrum, so the loss keeps its scale.
-        full = torch.full_like(weight, 2.0)
-        full[..., 0] = 1.0
-        if self.images.shape[-1] % 2 == 0:
-            full[..., -1] = 1.0
-        weight = weight / torch.sqrt((weight**2 * full).sum() / full.sum())
-        self._whitening = weight
-        return sigma2.cpu().numpy()
 
     def _batch_images(self, idx: torch.Tensor) -> torch.Tensor:
         return self.images[idx.to(self.images.device)].to(
@@ -795,40 +308,74 @@ class ConvergedSolver:
         )
 
     def _batches(self, idx: torch.Tensor) -> list[torch.Tensor]:
-        return list(idx.split(self.batchsize))
+        """
+        `idx` in the fewest batches of at most `batchsize`, equal to within one.
 
-    def _fit_batchsize(self, V: torch.Tensor) -> None:
-        """Halve the batch size until one gradient batch fits in memory."""
-        while True:
-            idx = torch.arange(
-                min(self.batchsize, self.n_particles), device=self.device
-            )
-            X = V.detach().clone().requires_grad_(True)
-            try:
-                with nufft.adjoint_tolerance(ADJOINT_TOLERANCE):
-                    r = self._whiten(self._predict(idx, X) - self._batch_images(idx))
-                    (0.5 * (r**2).sum()).backward()
-                return
-            except torch.cuda.OutOfMemoryError:
-                if self.batchsize == 1:
-                    raise
-                self.batchsize = max(1, self.batchsize // 2)
-                logger.info(
-                    f"{self._tag}: out of memory, batch size now {self.batchsize}"
-                )
-            finally:
-                del X
-                if self.device.type == "cuda":
-                    torch.cuda.empty_cache()
+        Not full batches and a short last one: the last batch's allocations
+        do not fit the blocks PyTorch's cache holds for the others, and a
+        line search of 150 particles at 59 (59, 59, 32) peaked 4.5 GiB, 12%,
+        above one of 59, which the batch-size probe measures. Three of 50
+        stay below it.
+        """
+        if len(idx) == 0:
+            return []
+        return list(idx.tensor_split(-(-len(idx) // self.batchsize)))
 
-    def _out_of_memory(self, error: BaseException) -> bool:
-        """Whether `error` is a device allocation failure, PyTorch's or cuFINUFFT's."""
-        if isinstance(error, torch.cuda.OutOfMemoryError):
-            return True
-        message = str(error)
-        return isinstance(error, RuntimeError) and (
-            "out of memory" in message or "non-uniform points" in message
+    def _choose_batchsize(self, V: torch.Tensor) -> None:
+        """
+        Predict the batch size from the memory a few small batches need.
+
+        The probe does a gradient pass, a curvature pass and a loss-change
+        pass, the work of an iteration, while holding the map-sized tensors
+        an iteration holds through its line search (`_HELD_VOLUMES`), so the
+        prediction covers the line search's peak and not only the gradient's.
+        """
+        if self._requested_batchsize != "auto":
+            return
+        # This rank's share is the most a pass gives it.
+        n_local = max(1, len(self._shard(torch.arange(self.n_particles))))
+        if self.device.type != "cuda":
+            self.batchsize = min(_CPU_BATCHSIZE, n_local)
+            return
+        gen = torch.Generator(device=self.device).manual_seed(self.seed)
+        d = torch.randn(V.shape, device=self.device, generator=gen)
+        d /= d.norm()
+        step = self._step_size(V, d)
+
+        def work(b: int) -> None:
+            self.batchsize = b
+            idx = torch.arange(b, device=self.device)
+            held = [torch.empty_like(V) for _ in range(_HELD_VOLUMES)]
+            grad, _ = self._gradient_pass(V, idx)
+            del grad
+            self._release()  # as `solve` does before its line search
+            self._curvature_pass(V, d, step, idx)
+            self._loss_changes_pass(V, d, [0.5 * step, step], idx)
+            del held
+
+        self.batch_prediction = predict_batchsize(
+            work, self.device, n_local, label=self._tag
         )
+        self.batchsize = self.batch_prediction.batchsize
+
+    def _release(self) -> None:
+        """
+        Free the NUFFT plans and PyTorch's cached blocks.
+
+        A plan is cached per batch size it meets (the anisomag warp pads a
+        batch, or each matrix group in it, to a power of two), so line-search
+        subsets that split differently every iteration kept adding plans,
+        and the line search's peak crept up from one iteration to the next
+        (42.0 to 42.4 GiB over four, with one anisomag matrix, 3000
+        particles at a 320 box). Released at the start of an iteration and
+        of its line search, the plans held are one pass's. PyTorch's cache,
+        emptied too, would otherwise keep what the last pass freed from
+        cuFINUFFT, which allocates from the driver: up to 40 GiB reserved
+        against 2 GiB allocated, measured between passes.
+        """
+        nufft.clear_plan_cache()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
     def _retrying(self, run: Any) -> Any:
         """
@@ -837,12 +384,16 @@ class ConvergedSolver:
         On a shared GPU another process can take memory mid-solve; the pass is
         redone from its start with smaller batches, which changes nothing but
         speed, since every pass sums over its particles regardless of batch.
+        This is a fallback, and catches PyTorch's allocation failures only:
+        when cuFINUFFT's own ``cudaMalloc`` fails, the CUDA context is left
+        unusable and the redone pass fails too (``cudaErrorInvalidValue``).
+        Keeping clear of that is `_choose_batchsize`'s job.
         """
         while True:
             try:
                 return run()
             except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
-                if not self._out_of_memory(error) or self.batchsize == 1:
+                if not out_of_memory(error) or self.batchsize == 1:
                     raise
                 self.batchsize = max(1, self.batchsize // 2)
                 logger.info(
@@ -855,32 +406,37 @@ class ConvergedSolver:
                     torch.cuda.empty_cache()
 
     def _gradient(self, V: torch.Tensor) -> tuple[torch.Tensor, float]:
-        """Data-term gradient and loss over every particle."""
-        result: tuple[torch.Tensor, float] = self._retrying(
-            lambda: self._gradient_pass(V)
-        )
-        return result
+        """Data-term gradient and loss over every particle, summed over the ranks."""
+        idx = self._shard(torch.arange(self.n_particles, device=self.device))
+        grad, loss = self._retrying(lambda: self._gradient_pass(V, idx))
+        (loss,) = self._sum_floats([loss])
+        return self._sum(grad), loss
 
-    def _gradient_pass(self, V: torch.Tensor) -> tuple[torch.Tensor, float]:
+    def _gradient_pass(
+        self, V: torch.Tensor, idx: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, float]:
+        """Data-term gradient and loss over `idx`, every particle by default."""
+        if idx is None:
+            idx = torch.arange(self.n_particles, device=self.device)
         X = V.detach().clone().requires_grad_(True)
         total = torch.zeros((), device=self.device, dtype=torch.float64)
         with nufft.adjoint_tolerance(ADJOINT_TOLERANCE):
-            for idx in self._batches(
-                torch.arange(self.n_particles, device=self.device)
-            ):
-                r = self._whiten(self._predict(idx, X) - self._batch_images(idx))
+            for b in self._batches(idx):
+                r = self._predict(b, X) - self._batch_images(b)
                 loss = 0.5 * (r**2).sum()
                 loss.backward()
                 total += loss.detach().double()
-        assert X.grad is not None
+        if X.grad is None:  # no particles: this rank's share is empty
+            return torch.zeros_like(X), 0.0
         return X.grad, float(total)
 
     def _curvature(
         self, V: torch.Tensor, d: torch.Tensor, step: float, idx: torch.Tensor
     ) -> float:
-        """``sum_i ||J_i d||^2`` over `idx` (see `_curvature_pass`)."""
+        """``sum_i ||J_i d||^2`` over `idx` (see `_curvature_pass`), over the ranks."""
+        idx = self._shard(idx)
         result: float = self._retrying(lambda: self._curvature_pass(V, d, step, idx))
-        return result
+        return self._sum_floats([result])[0]
 
     @torch.no_grad()
     def _curvature_pass(
@@ -889,9 +445,8 @@ class ConvergedSolver:
         """``sum_i ||J_i d||^2`` over `idx`, by a central difference of size `step`."""
         total = torch.zeros((), device=self.device, dtype=torch.float64)
         for b in self._batches(idx):
-            jd = self._whiten(
-                (self._predict(b, V + step * d) - self._predict(b, V - step * d))
-                / (2 * step)
+            jd = (self._predict(b, V + step * d) - self._predict(b, V - step * d)) / (
+                2 * step
             )
             total += (jd.double() ** 2).sum()
         return float(total)
@@ -899,11 +454,12 @@ class ConvergedSolver:
     def _loss_changes(
         self, V: torch.Tensor, d: torch.Tensor, steps: list[float], idx: torch.Tensor
     ) -> list[float]:
-        """Change of the data loss on `idx` for each step (see `_loss_changes_pass`)."""
+        """Change of the data loss on `idx` for each step (see `_loss_changes_pass`), over the ranks."""
+        idx = self._shard(idx)
         result: list[float] = self._retrying(
             lambda: self._loss_changes_pass(V, d, steps, idx)
         )
-        return result
+        return self._sum_floats(result)
 
     @torch.no_grad()
     def _loss_changes_pass(
@@ -925,11 +481,7 @@ class ConvergedSolver:
             for k, a in enumerate(steps):
                 pa = self._predict(b, V + a * d)
                 totals[k] += (
-                    0.5
-                    * (
-                        self._whiten(pa - p0).double()
-                        * self._whiten(pa + p0 - 2 * y).double()
-                    ).sum()
+                    0.5 * ((pa - p0).double() * (pa + p0 - 2 * y).double()).sum()
                 )
         return [float(t) for t in totals]
 
@@ -952,13 +504,12 @@ class ConvergedSolver:
     # ------------------------------------------------------------------
     # Fourier-space operators
 
-    def _filter(self, X: torch.Tensor, multiplier: torch.Tensor) -> torch.Tensor:
-        """A Fourier multiplier on each channel (or on one volume)."""
-        dims = (-3, -2, -1)
-        f = torch.fft.rfftn(X, dim=dims) * multiplier
-        return torch.fft.irfftn(f, s=X.shape[-3:], dim=dims)
+    def _filter(self, V: torch.Tensor, multiplier: torch.Tensor) -> torch.Tensor:
+        """A Fourier multiplier on the half spectrum."""
+        return torch.fft.irfftn(torch.fft.rfftn(V) * multiplier, s=V.shape)
 
-    def _project_one(self, V: torch.Tensor, band: torch.Tensor | None) -> torch.Tensor:
+    def _project(self, V: torch.Tensor) -> torch.Tensor:
+        """S: onto the point group and the band limit, as an Adam step does."""
         model = self.model
         if model.symmetry is not None:
             V = apply_symmetry(
@@ -968,26 +519,8 @@ class ConvergedSolver:
                 method=model.symmetry_mode,
             )
         V = V.contiguous()
-        _apply_kmask_inplace(V, band)
+        _apply_kmask_inplace(V, self._kmask_half)
         return V
-
-    def _project(self, X: torch.Tensor) -> torch.Tensor:
-        """S: each channel onto the point group and its band limit, as an
-        Adam step does for the map."""
-        if X.ndim == 3:
-            return self._project_one(X, self._kmask_half)
-        bands = [self._kmask_half, self._wband]
-        return torch.stack([self._project_one(X[c], bands[c]) for c in range(len(X))])
-
-    def _to_map(self, X: torch.Tensor) -> torch.Tensor:
-        """The map(s) the model sees for unknowns `X`: ``support * S(X)``."""
-        X = self._project(X)
-        return X if self.support is None else X * self.support
-
-    def _to_map_adjoint(self, G: torch.Tensor) -> torch.Tensor:
-        """The adjoint of `_to_map`, ``S(support * G)``: a gradient in the
-        map, taken back to the unknowns."""
-        return self._project(G if self.support is None else G * self.support)
 
     def _random_direction(
         self, selection: torch.Tensor, generator: torch.Generator
@@ -997,16 +530,11 @@ class ConvergedSolver:
             torch.randn(shape, device=self.device, generator=generator),
             torch.randn(shape, device=self.device, generator=generator),
         )
-        d = torch.fft.irfftn(noise * selection, s=(self.n,) * 3)
+        d = torch.fft.irfftn(noise * selection, s=(self.n,) * 3) * self.probe_support
         return d / d.norm()
 
     def _step_size(self, V: torch.Tensor, d: torch.Tensor) -> float:
         return 1e-2 * max(float(V.norm()), 1e-12) / float(d.norm())
-
-    def _in_channel(self, d: torch.Tensor, channel: int) -> torch.Tensor:
-        out = torch.zeros((self.channels, *d.shape), device=d.device, dtype=d.dtype)
-        out[channel] = d
-        return out
 
     def measure_curvature(
         self,
@@ -1022,7 +550,7 @@ class ConvergedSolver:
         Parameters
         ----------
         V : torch.Tensor
-            State the curvature is measured at, ``(channels, n, n, n)``.
+            Map the curvature is measured at, ``(n, n, n)``.
         n_bands : int
             Radial bands between 0 and Nyquist (at most ``n // 2``).
         n_probes : int
@@ -1049,7 +577,7 @@ class ConvergedSolver:
         for b in range(nb):
             selection = (self.radius >= edges[b]) & (self.radius < edges[b + 1])
             for _ in range(n_probes):
-                d = self._in_channel(self._random_direction(selection, gen), 0)
+                d = self._sync(self._random_direction(selection, gen))
                 bands[b] += (
                     self._curvature(V, d, self._step_size(V, d), particles)
                     * per_particle
@@ -1062,46 +590,15 @@ class ConvergedSolver:
             selection = self.shell == s
             if s == 0:
                 d = torch.fft.irfftn(selection.to(torch.complex64), s=(self.n,) * 3)
+                d = d * self.probe_support
                 d = d / d.norm()
             else:
                 d = self._random_direction(selection, gen)
-            d = self._in_channel(d, 0)
+            d = self._sync(d)
             low.append(
                 self._curvature(V, d, self._step_size(V, d), particles) * per_particle
             )
         return bands, low
-
-    def measure_absorption_curvature(
-        self, X: torch.Tensor
-    ) -> tuple[list[int], list[float]]:
-        """
-        The data term's curvature along W, at a ladder of shells inside W's band.
-
-        Measured on 2% of the particles (256 to 4096), one random direction
-        per shell, and interpolated between shells for the preconditioner.
-        """
-        assert self._wband is not None
-        gen = torch.Generator(device=self.device).manual_seed(self.seed + 3)
-        cpu_gen = torch.Generator().manual_seed(self.seed + 3)
-        top = int(self.radius[self._wband > 0].max())
-        ladder = sorted(
-            {s for s in (0, 1, 2, 3, 4, 6, 8, 12, 16, 20, 28) if s < top} | {top}
-        )
-        particles = self._subset(0.02, 256, 4096, cpu_gen)
-        per_particle = self.n_particles / len(particles)
-        values = []
-        for s in ladder:
-            selection = self.shell == s
-            if s == 0:
-                d = torch.fft.irfftn(selection.to(torch.complex64), s=(self.n,) * 3)
-                d = d / d.norm()
-            else:
-                d = self._random_direction(selection, gen)
-            d = self._in_channel(d, 1)
-            values.append(
-                self._curvature(X, d, self._step_size(X, d), particles) * per_particle
-            )
-        return ladder, values
 
     # ------------------------------------------------------------------
 
@@ -1130,21 +627,11 @@ class ConvergedSolver:
         # carry the cube's corners onto themselves, so the noise there (16% of
         # an Adam map's norm on EMPIAR-12391) changes 14% per application, the
         # whole map 2%, and the projected iteration walked uphill.
-        V0 = V.to(self.device, torch.float32)
-        if self.channels == 1:
-            start = V0[None]
-        else:
-            # W corrects the amplitude contrast; it starts at none, which is
-            # the starting map's own model.
-            start = torch.stack([V0, torch.zeros_like(V0)])
-        V = self._to_map(start)  # the map for U = the start, (channels, n, n, n)
-        del V0, start
-        self._fit_batchsize(V)
+        V = self._project(V.to(self.device, torch.float32))  # the map for U = the start
+        V = self._sync(V)
+        self._choose_batchsize(V)
 
         t0 = time.perf_counter()
-        noise_info: dict[str, Any] = {}
-        if self.noise_weighting:
-            noise_info["noise_power"] = self.estimate_noise(V).tolist()
         bands, low = self.measure_curvature(V)
         nb = len(bands)
         centres = (np.arange(nb) + 0.5) * (self.n / 2) / nb
@@ -1163,25 +650,6 @@ class ConvergedSolver:
         #: The prior's per-voxel weight on the half spectrum, ``W(k) / SSNR(k)``.
         self.prior_weight = lam
         del W, ssnr
-        absorption_info: dict[str, Any] = {}
-        if self.channels == 2:
-            assert self._wband is not None
-            ladder, values = self.measure_absorption_curvature(V)
-            Hw = torch.as_tensor(
-                np.interp(self.radius.cpu().numpy(), ladder, values),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            # A weak ridge inside the band; W is zero outside it anyway.
-            lam_w = 1e-3 * float(np.median(values)) * self._wband + (1 - self._wband)
-            lam = torch.stack([lam, lam_w])
-            precondition = torch.stack([precondition, self._wband / (Hw + lam_w)])
-            absorption_info = dict(
-                absorption_ladder=ladder, absorption_curvature=values
-            )
-            del Hw, lam_w
-        else:
-            lam, precondition = lam[None], precondition[None]
         t_curvature = time.perf_counter() - t0
         logger.info(
             f"{self._tag}: curvature measured in {t_curvature:.0f} s, batch size {self.batchsize}"
@@ -1194,12 +662,22 @@ class ConvergedSolver:
         z_prev: torch.Tensor | None = None
         for it in range(n_iter):
             t0 = time.perf_counter()
+            V = self._sync(V)
+            self._release()
+            _log_memory(self.device, f"iteration {it + 1} start")
             grad, data_loss = self._gradient(V)
+            _log_memory(self.device, f"iteration {it + 1} after gradient")
+            # The exact symmetrisation in `_project` plans NUFFTs of its own,
+            # allocated by cuFINUFFT from the driver; left behind the pass's
+            # plans and PyTorch's cache, that allocation failed (I1, box 448,
+            # batch 638 on a 46 GiB L40), and a failed cuFINUFFT cudaMalloc
+            # leaves the context unusable, past `_retrying`'s reach.
+            self._release()
             lam_V = self._filter(V, lam)
             objective = data_loss + 0.5 * float((V * lam_V).sum())
             grad_V = grad + lam_V  # dObjective/dV
             del grad, lam_V
-            g = self._to_map_adjoint(grad_V)  # dObjective/dU
+            g = self._project(grad_V)  # dObjective/dU
             # Preconditioner S M S: M is radial, diagonal on the DFT grid, but
             # an exact rotation average is not (quarter turns of an even box
             # land off-grid), so M alone puts the search direction into what S
@@ -1219,18 +697,20 @@ class ConvergedSolver:
             # from the full gradient in V, not as g.d, which equals it only
             # as far as S is self-adjoint (1e-5 on a real map, 1.6e-3 for I1
             # on an 8^3 box, enough near convergence to flip its sign).
-            d_map = self._to_map(d)
-            slope = float((grad_V * d_map).sum())
+            d_map = self._sync(self._project(d))
+            slope = self._agree(float((grad_V * d_map).sum()))
             if slope >= 0 and not steepest:
                 d = -z
-                d_map = self._to_map(d)
-                slope = float((grad_V * d_map).sum())
+                d_map = self._sync(self._project(d))
+                slope = self._agree(float((grad_V * d_map).sum()))
             del grad_V
-            d_lam_d = float((d_map * self._filter(d_map, lam)).sum())
+            d_lam_d = self._agree(float((d_map * self._filter(d_map, lam)).sum()))
             subset = self._subset(
                 self.line_search_fraction, 32, self.n_particles, cpu_gen
             )
             per_particle = self.n_particles / len(subset)
+            self._release()
+            _log_memory(self.device, f"iteration {it + 1} before line search")
             curvature = (
                 self._curvature(V, d_map, self._step_size(V, d_map), subset)
                 * per_particle
@@ -1253,6 +733,7 @@ class ConvergedSolver:
                 denominator = data_curvature + d_lam_d
                 a_star = -slope / denominator if denominator > 0 else alpha
                 alpha = float(np.clip(a_star, 0.05 * alpha, 2.0 * alpha))
+            _log_memory(self.device, f"iteration {it + 1} after line search")
             V = V + alpha * d_map  # the map of U + alpha d, the map being linear in U
             del d_map
             d_prev, g_prev, z_prev = d, g, z
@@ -1267,24 +748,99 @@ class ConvergedSolver:
             logger.info(
                 f"{self._tag}: iteration {it + 1}/{n_iter}, objective {objective:.6g}, {entry['seconds']:.0f} s"
             )
-            if self.device.type == "cuda":
-                torch.cuda.empty_cache()
 
+        prediction = self.batch_prediction
+        batchsizes = [self.batchsize]
+        if self.world_size > 1:
+            gathered: list[Any] = [None] * self.world_size
+            dist.all_gather_object(gathered, self.batchsize)
+            batchsizes = [int(b) for b in gathered]
         info = dict(
             n_particles=self.n_particles,
             batchsize=self.batchsize,
+            n_devices=self.world_size,
+            batchsize_per_device=batchsizes,
+            batch_prediction=None
+            if prediction is None
+            else dict(
+                batchsize=prediction.batchsize,
+                fixed_gib=round(prediction.fixed / 2**30, 3),
+                per_particle_gib=round(prediction.per_particle / 2**30, 4),
+                free_gib=round(prediction.free / 2**30, 2),
+            ),
             curvature_seconds=round(t_curvature, 1),
             seconds=round(time.perf_counter() - t_start, 1),
             band_curvature=bands.tolist(),
             low_shell_curvature=low,
             ssnr=self.ssnr.tolist(),
-            **absorption_info,
-            **noise_info,
         )
+        if self.window is not None:
+            V = V * self.window  # the map the forward model saw
         return SolveResult(
-            volume=V[0],
-            unfiltered=unfilter(V[0], self.ssnr),
-            log=log,
-            info=info,
-            absorption=V[1] if self.channels == 2 else None,
+            volume=V, unfiltered=unfilter(V, self.ssnr), log=log, info=info
         )
+
+
+def solve_on_devices(
+    model: Reconstructor,
+    images: torch.Tensor,
+    ssnr: np.ndarray,
+    n_iter: int,
+    devices: list[torch.device],
+    **solver_kwargs: Any,
+) -> SolveResult:
+    """
+    `ConvergedSolver.solve` on one device or data-parallel across several.
+
+    On several devices this process is rank 0 and every other rank is a
+    spawned process (`_training.run_on_ranks`) with its own replica of
+    `model`, its own NUFFT plans and its own batch-size prediction, over
+    its share of the particles. `images` stays on the CPU and reaches the
+    other ranks through shared memory; each rank copies only its share's
+    batches to its device.
+
+    Parameters
+    ----------
+    model : Reconstructor
+        The forward model, holding the starting map ``V``; moved to the
+        first device.
+    images : torch.Tensor
+        The half-set's images, ``(N, H, W)``, on the CPU.
+    ssnr : numpy.ndarray
+        Half-map SSNR per shell (see `ConvergedSolver`).
+    n_iter : int
+        Conjugate-gradient iterations.
+    devices : list of torch.device
+        One rank per device.
+    **solver_kwargs
+        Further `ConvergedSolver` arguments (``batchsize``, ``seed``,
+        ``label``, ...).
+
+    Returns
+    -------
+    SolveResult
+        Rank 0's result; every rank holds the same map.
+    """
+    if len(devices) == 1:
+        model = model.to(devices[0])
+        solver = ConvergedSolver(model, images, ssnr, **solver_kwargs)
+        return solver.solve(model.V.detach(), n_iter)
+    result: SolveResult = run_on_ranks(
+        _solve_rank, devices, (model.cpu(), images, ssnr, n_iter, solver_kwargs)
+    )
+    return result
+
+
+def _solve_rank(
+    rank: int,
+    devices: list[torch.device],
+    model: Reconstructor,
+    images: torch.Tensor,
+    ssnr: np.ndarray,
+    n_iter: int,
+    solver_kwargs: dict[str, Any],
+) -> SolveResult:
+    """One rank of `solve_on_devices`, inside its process group."""
+    model = model.to(devices[rank])
+    solver = ConvergedSolver(model, images, ssnr, distributed=True, **solver_kwargs)
+    return solver.solve(model.V.detach(), n_iter)

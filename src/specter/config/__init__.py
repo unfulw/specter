@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ._ice import ICE_CACHE_HELP, IceCacheConfig
 from ._loader import (
+    DEPRECATED_CONFIG_ALIASES,
     RENAMED_CONFIG_KEYS,
     ConfigT,
     apply_overrides,
@@ -12,6 +13,7 @@ from ._loader import (
 from ._match import MATCH_HELP, MatchConfig
 from ._micrograph import MICROGRAPH_HELP, MicrographConfig
 from ._particle import PARTICLE_STACK_HELP, ParticleStackConfig
+from ._potential import POTENTIAL_HELP, PotentialConfig
 from ._paths import (
     PDB_CACHE_ENV_VAR,
     REPO_ROOT,
@@ -30,6 +32,10 @@ from ._reconstruction import (
 from ._scalar_range import ScalarOrRange, parse_scalar_or_range
 from ._tiltseries import TILT_SERIES_HELP, TiltSeriesConfig
 from ._tomogram import TOMOGRAM_HELP, TomogramConfig
+from ._tomogram_reconstruction import (
+    TOMOGRAM_RECONSTRUCTION_HELP,
+    TomogramReconstructionConfig,
+)
 from ._validation import validate_config
 
 __all__ = [
@@ -39,20 +45,25 @@ __all__ = [
     "MICROGRAPH_HELP",
     "PARTICLE_STACK_HELP",
     "PDB_CACHE_ENV_VAR",
+    "POTENTIAL_HELP",
     "RECONSTRUCTION_HELP",
+    "DEPRECATED_CONFIG_ALIASES",
     "RENAMED_CONFIG_KEYS",
     "REPO_ROOT",
     "PROJECT_MARKER",
     "TILT_SERIES_HELP",
     "TOMOGRAM_HELP",
+    "TOMOGRAM_RECONSTRUCTION_HELP",
     "ConfigT",
     "IceCacheConfig",
     "MicrographConfig",
     "ParticleStackConfig",
+    "PotentialConfig",
     "ReconstructionConfig",
     "ScalarOrRange",
     "TiltSeriesConfig",
     "TomogramConfig",
+    "TomogramReconstructionConfig",
     "apply_overrides",
     "cryosparc_ref_for_halfset",
     "default_output_dir",

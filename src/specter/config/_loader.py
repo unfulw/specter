@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+import warnings
 from dataclasses import fields
 from typing import Any, TypeVar, overload
 
@@ -11,6 +12,7 @@ from ._ice import IceCacheConfig
 from ._match import MatchConfig
 from ._micrograph import MicrographConfig
 from ._particle import ParticleStackConfig
+from ._potential import PotentialConfig
 from ._reconstruction import ReconstructionConfig
 from ._tiltseries import TiltSeriesConfig
 from ._tomogram import TomogramConfig
@@ -23,6 +25,33 @@ RENAMED_CONFIG_KEYS = {
     "specimen_chunk_size": "crowd_chunk_size",
 }
 
+#: Deprecated spellings still accepted, mapped to the current field name.
+#: Loading one emits a DeprecationWarning; giving both spellings is an error.
+#: ``phaseshift`` became ``phase_shift_rad``, CryoSPARC's name for the same
+#: radians.
+DEPRECATED_CONFIG_ALIASES = {
+    "phaseshift": "phase_shift_rad",
+}
+
+
+def _resolve_aliases(values: dict, field_names: set[str], where: str) -> dict:
+    """`values` with each deprecated alias renamed to its current field."""
+    out = dict(values)
+    for old, new in DEPRECATED_CONFIG_ALIASES.items():
+        if old not in out or new not in field_names:
+            continue
+        if new in out:
+            raise ValueError(
+                f"{where}: {old!r} is a deprecated alias of {new!r}; give only {new!r}."
+            )
+        warnings.warn(
+            f"{where}: {old!r} is deprecated; write {new!r} instead.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        out[new] = out.pop(old)
+    return out
+
 
 ConfigT = TypeVar(
     "ConfigT",
@@ -31,47 +60,20 @@ ConfigT = TypeVar(
     TiltSeriesConfig,
     TomogramConfig,
     IceCacheConfig,
+    PotentialConfig,
     ReconstructionConfig,
     MatchConfig,
 )
 
 
 @overload
-def load_config(
-    path: str, config_cls: type[ParticleStackConfig] = ...
-) -> ParticleStackConfig: ...
+def load_config(path: str) -> ParticleStackConfig: ...
 @overload
-def load_config(path: str, config_cls: type[MicrographConfig]) -> MicrographConfig: ...
-@overload
-def load_config(path: str, config_cls: type[TiltSeriesConfig]) -> TiltSeriesConfig: ...
-@overload
-def load_config(path: str, config_cls: type[TomogramConfig]) -> TomogramConfig: ...
-@overload
-def load_config(path: str, config_cls: type[IceCacheConfig]) -> IceCacheConfig: ...
-@overload
-def load_config(
-    path: str, config_cls: type[ReconstructionConfig]
-) -> ReconstructionConfig: ...
-@overload
-def load_config(path: str, config_cls: type[MatchConfig]) -> MatchConfig: ...
+def load_config(path: str, config_cls: type[ConfigT]) -> ConfigT: ...
 def load_config(
     path: str,
-    config_cls: type[ParticleStackConfig]
-    | type[MicrographConfig]
-    | type[TiltSeriesConfig]
-    | type[TomogramConfig]
-    | type[IceCacheConfig]
-    | type[ReconstructionConfig]
-    | type[MatchConfig] = ParticleStackConfig,
-) -> (
-    ParticleStackConfig
-    | MicrographConfig
-    | TiltSeriesConfig
-    | TomogramConfig
-    | IceCacheConfig
-    | ReconstructionConfig
-    | MatchConfig
-):
+    config_cls: type[ConfigT] | type[ParticleStackConfig] = ParticleStackConfig,
+) -> ConfigT | ParticleStackConfig:
     """
     Load a config dataclass from a TOML file.
 
@@ -82,23 +84,37 @@ def load_config(
         group fields for readability; all tables are flattened into one
         namespace before validation. List-of-tables fields (e.g.
         `[[protein_specs]]`) are passed through as `list[dict]`.
-    config_cls : type[ParticleStackConfig] | type[MicrographConfig] | type[TiltSeriesConfig] | type[TomogramConfig] | type[IceCacheConfig] | type[ReconstructionConfig]
+    config_cls : type[ParticleStackConfig] | type[MicrographConfig] | type[TiltSeriesConfig] | type[TomogramConfig] | type[IceCacheConfig] | type[PotentialConfig] | type[ReconstructionConfig]
         Dataclass to populate from the TOML fields. Defaults to
         `ParticleStackConfig` for backward compatibility.
 
     Returns
     -------
-    ParticleStackConfig | MicrographConfig | TiltSeriesConfig | TomogramConfig | IceCacheConfig | ReconstructionConfig
+    ParticleStackConfig | MicrographConfig | TiltSeriesConfig | TomogramConfig | IceCacheConfig | PotentialConfig | ReconstructionConfig
         Config with unset fields filled from `config_cls` defaults.
     """
     with open(path, "rb") as f:
         raw = tomllib.load(f)
     flat: dict = {}
-    for value in raw.values():
-        if isinstance(value, dict):
-            flat.update(value)
-    flat.update({k: v for k, v in raw.items() if not isinstance(v, dict)})
-    unknown = sorted(set(flat) - {f.name for f in fields(config_cls)})
+    where: dict[str, list[str]] = {}
+    for table, value in raw.items():
+        entries = value if isinstance(value, dict) else {table: value}
+        for key in entries:
+            where.setdefault(key, []).append(
+                f"[{table}]" if isinstance(value, dict) else "the top level"
+            )
+        flat.update(entries)
+    repeated = {key: places for key, places in where.items() if len(places) > 1}
+    if repeated:
+        # Tables are flattened into one namespace, so a key set in two of
+        # them would otherwise be resolved silently by table order.
+        detail = "; ".join(
+            f"{key!r} in {', '.join(places)}" for key, places in repeated.items()
+        )
+        raise ValueError(f"{path}: field(s) set more than once: {detail}.")
+    field_names = {f.name for f in fields(config_cls)}
+    flat = _resolve_aliases(flat, field_names, path)
+    unknown = sorted(set(flat) - field_names)
     if unknown:
         # Without this, a stale or mistyped table surfaces as a bare
         # "__init__() got an unexpected keyword argument", which names the
@@ -139,6 +155,7 @@ def apply_overrides(config: ConfigT, overrides: dict) -> ConfigT:
         The same `config` instance, mutated.
     """
     valid = {f.name for f in fields(config)}
+    overrides = _resolve_aliases(overrides, valid, "apply_overrides")
     unknown = sorted(set(overrides) - valid)
     if unknown:
         # A blind setattr would happily attach an override under a name no

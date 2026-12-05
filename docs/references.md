@@ -23,8 +23,7 @@ uses it for.
   [github.com/seung-lab/connected-components-3d](https://github.com/seung-lab/connected-components-3d)
 - **cryosparc-tools**: reading and writing CryoSPARC `.cs` files.
   [github.com/cryoem-uoft/cryosparc-tools](https://github.com/cryoem-uoft/cryosparc-tools)
-- **CuPy**: the GPU Euclidean distance transform of the spherical-harmonics
-  membrane backend. Okuta, R., Unno, Y., Nishino, D., Hido, S., & Loomis, C.
+- **CuPy**: the GPU Euclidean distance transform of the membrane geometry. Okuta, R., Unno, Y., Nishino, D., Hido, S., & Loomis, C.
   (2017). CuPy: A NumPy-compatible library for NVIDIA GPU calculations.
   *Workshop on Machine Learning Systems (LearningSys), Neural Information
   Processing Systems (NIPS)*.
@@ -34,8 +33,6 @@ uses it for.
   potential builder. Wojdyr, M. (2022). GEMMI: A library for structural
   biology. *Journal of Open Source Software*, 7(73), 4200.
   [doi:10.21105/joss.04200](https://doi.org/10.21105/joss.04200)
-- **Lightning**: the training loop and multi-GPU execution of Ghostbuster.
-  [github.com/Lightning-AI/pytorch-lightning](https://github.com/Lightning-AI/pytorch-lightning)
 - **Matplotlib**: every figure SPECTER draws. Hunter, J. D. (2007).
   Matplotlib: A 2D graphics environment. *Computing in Science &
   Engineering*, 9(3), 90–95.

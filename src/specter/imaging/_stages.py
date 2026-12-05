@@ -11,14 +11,14 @@ scattering and detection are already free functions or modules of their own
 (:func:`~specter.potential.apply_dose_damage`,
 :func:`~specter.potential.aperture_lowpass`,
 :class:`~specter.scattering.Scattering`,
-:class:`~specter.microscope.Detector`).
+:class:`~specter.detectors.Detector`).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -28,21 +28,28 @@ from ..ice import IceBank, RandomIcemaker
 from ..ice._blend import IceSlabBlender
 from ..potential import (
     FULL_OCCUPANCY_POTENTIAL_V,
+    absorption_from_occupancy,
     aperture_mfp_ice,
     aperture_mfp_protein,
+    apply_dose_damage,
     ice_inelastic_mfp,
     inelastic_absorption_potential,
     potential_occupancy_slabs,
 )
 from ..random_seed import derive_seed, seeded_rng
-from ..scattering._kernels import fourier_crop_xy, fourier_upsample_xy
+from ..arrays import fourier_crop_xy, fourier_upsample_xy
 from ..settings import Camera, Ice, Optics, Propagation
+
+if TYPE_CHECKING:
+    from ._data import Exposure
 
 __all__ = [
     "RemovalMFPs",
     "aberrate",
+    "check_objective_aperture",
     "crowd_into",
     "draw_ice",
+    "damaged_free_fraction",
     "free_fraction",
     "mfp_absorption_field",
     "read_dose_weights",
@@ -98,20 +105,25 @@ def read_dose_weights(camera: Camera) -> tuple[torch.Tensor | None, float | None
     return w, max_freq
 
 
+def check_objective_aperture(p: Propagation, objective_aperture: float | None) -> None:
+    """Refuse an objective aperture outside ``absorption_model="inelastic_mfp"``."""
+    if objective_aperture is not None and p.absorption_model != "inelastic_mfp":
+        raise ValueError(
+            "objective_aperture requires absorption_model='inelastic_mfp': "
+            "under 'alpha' the fitted amplitude contrast already stands in "
+            "for aperture loss"
+        )
+
+
 def solvent_exposure_filter(
-    ice: Ice,
-    camera: Camera,
-    pixel_size: float,
-    dose: float,
-    weights: torch.Tensor | None,
-    weights_max_frequency: float | None,
+    ice: Ice, exposure: Exposure, pixel_size: float, dose: float
 ) -> Callable[[torch.Tensor], None] | None:
     """
     The in-place solvent-exposure filter for one exposure, or None.
 
     :func:`~specter.ice.apply_solvent_exposure` with the exposure's frame
-    structure: ``camera.n_frames`` frames (one when unset) summed under
-    `weights`. Shared by `Sample` and `TiltSeries`, which filter a whole ice
+    structure: ``exposure.n_frames`` frames (one when unset) summed under its
+    weights. Shared by `Sample` and `TiltSeries`, which filter a whole ice
     canvas before it is blended, and by `Specimen`, which hands it to
     :func:`solvate` to filter each particle's ice draw.
 
@@ -119,14 +131,12 @@ def solvent_exposure_filter(
     ----------
     ice : Ice
         Supplies ``motion_variance``; None returns None.
-    camera : Camera
-        Supplies ``n_frames``.
+    exposure : Exposure
+        Supplies the frame count and the frame weights.
     pixel_size : float
         Voxel size in Angstrom.
     dose : float
         The exposure's dose in e-/A^2.
-    weights, weights_max_frequency
-        As returned by :func:`read_dose_weights`.
 
     Returns
     -------
@@ -135,10 +145,11 @@ def solvent_exposure_filter(
     """
     if ice.motion_variance is None:
         return None
-    from ..ice._exposure import apply_solvent_exposure
+    from ..ice import apply_solvent_exposure
 
     variance = ice.motion_variance
-    n_frames = camera.n_frames or 1
+    n_frames = exposure.n_frames or 1
+    weights, weights_max_frequency = exposure.weights, exposure.weights_max_frequency
 
     def apply(canvas: torch.Tensor) -> None:
         apply_solvent_exposure(
@@ -323,6 +334,47 @@ def mfp_absorption_field(
     )
 
 
+def mfp_absorption_from_occupancy(
+    occupancy: torch.Tensor,
+    removal_mfps: RemovalMFPs,
+    has_solvent: bool,
+) -> torch.Tensor:
+    """
+    :func:`mfp_absorption_field` from the dry specimen's occupancy, in place.
+
+    For `Specimen`, which places a template's occupancy with each copy of it
+    rather than reading it off every image's volume.
+
+    Parameters
+    ----------
+    occupancy : torch.Tensor
+        Occupancy of the dry specimen in [0, 1], ``(..., Z, Y, X)``;
+        overwritten.
+    removal_mfps : RemovalMFPs
+        The resolved mean free paths.
+    has_solvent : bool
+        Whether solvent surrounds the specimen.
+
+    Returns
+    -------
+    torch.Tensor
+        Absorption potential in volts, `occupancy` itself unless the field is
+        uniform.
+    """
+    return absorption_from_occupancy(
+        occupancy,
+        removal_mfps.voltage,
+        mfp_solvent_A=(
+            removal_mfps.removal("solvent") if has_solvent else float("inf")
+        ),
+        mfp_specimen_A=(
+            None
+            if removal_mfps.inelastic_specimen is None
+            else removal_mfps.removal("specimen")
+        ),
+    )
+
+
 # The stochastic stages of one image's forward pass, each seeded from
 # (run seed, particle index, stage) when the generator has a seed, so no stage
 # can read another's stream. Values are arbitrary but fixed: changing one
@@ -331,6 +383,7 @@ SEED_STAGE_CROWD = 0
 SEED_STAGE_ICE = 1
 SEED_STAGE_DETECTOR = 2
 SEED_STAGE_SPECIMEN = 3
+SEED_STAGE_DEFORMATION = 4
 
 
 def packer_seed(item_seed: int, packing_seed: int | None) -> int:
@@ -427,18 +480,141 @@ def crowd_into(
             crowd.packing_seed = packing_seed
 
 
+def crowd_placements(
+    crowd: CrowdWithDuplicates, seeds: list[int] | None, n: int
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+    """
+    Each item's crowd placements (:meth:`CrowdWithDuplicates.placements`).
+
+    Drawn as :func:`crowd_into` draws them, item by item under the same seeds,
+    so :meth:`CrowdWithDuplicates.stamp_rows` with these stamps the copies
+    :func:`crowd_into` would.
+
+    Parameters
+    ----------
+    crowd : CrowdWithDuplicates
+        The crowding stage.
+    seeds : list of int or None
+        One seed per item, or None for the global RNG.
+    n : int
+        Number of items.
+
+    Returns
+    -------
+    list
+        One placement (or None, for no copies) per item.
+    """
+    placed: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = []
+    with torch.no_grad(), limited_cpu_threads():
+        if seeds is None:
+            return [crowd.placements() for _ in range(n)]
+        packing_seed = crowd.packing_seed
+        try:
+            for item_seed in seeds:
+                crowd.packing_seed = packer_seed(item_seed, packing_seed)
+                with seeded_rng(item_seed):
+                    placed.append(crowd.placements())
+        finally:
+            crowd.packing_seed = packing_seed
+    return placed
+
+
+def draw_exposed_ice(
+    icemaker: IceBank | RandomIcemaker,
+    *,
+    pixel_size: float,
+    nxy: int,
+    nz: int,
+    relax_steps: int,
+    seeds: list[int] | None,
+    n: int,
+    device: torch.device,
+    exposure_filter: Callable[[torch.Tensor], None] | None = None,
+) -> list[torch.Tensor]:
+    """
+    Each item's unweighted ice canvas, ``(1, nz, nxy, nxy)``, as :func:`solvate` draws it.
+
+    Drawn and exposure-filtered whole, since the ice library's tiling and the
+    filter act across the full depth; :func:`solvate_slab` then blends a
+    z-range of it at a time.
+    """
+    ices = []
+    for b in range(n):
+        ice = draw_ice(
+            icemaker,
+            nxy,
+            nz,
+            pixel_size,
+            relax_steps,
+            None if seeds is None else seeds[b],
+        ).to(device)
+        if exposure_filter is not None:
+            exposure_filter(ice)
+        ices.append(ice)
+    return ices
+
+
+def solvate_slab(
+    V: torch.Tensor,
+    ices: list[torch.Tensor],
+    start: int,
+    *,
+    pixel_size: float,
+    nxy: int,
+    pad: int,
+    free: torch.Tensor,
+) -> torch.Tensor:
+    """
+    :func:`solvate` for slices ``start`` to ``start + V.shape[1]`` of a volume.
+
+    `V` and `free` hold only those slices. The free fraction is given, so the
+    blend is elementwise and each voxel receives what :func:`solvate` gives
+    it.
+
+    Parameters
+    ----------
+    V : torch.Tensor
+        ``(B, Z, Y, X)`` slab, modified in place.
+    ices : list of torch.Tensor
+        :func:`draw_exposed_ice`'s canvases, one per item.
+    start : int
+        The slab's first slice.
+    pixel_size, nxy, pad
+        As for :func:`solvate`.
+    free : torch.Tensor
+        The slab's free fraction, ``(B, Z, Y, X)``.
+
+    Returns
+    -------
+    torch.Tensor
+        `V`.
+    """
+    ridx = reflect_index(nxy, pad, V.device) if pad else None
+    end = start + V.shape[1]
+    for b, ice in enumerate(ices):
+        slab = ice[:, start:end]
+        if ridx is not None:
+            slab = slab.index_select(-2, ridx).index_select(-1, ridx)
+        else:
+            slab = slab.clone()
+        IceSlabBlender(pixel_size).add(
+            V[b : b + 1], slab, 0, end - start, free=free[b : b + 1]
+        )
+        del slab
+    return V
+
+
 def free_fraction(
     V: torch.Tensor, pixel_size: float, full: torch.Tensor
 ) -> torch.Tensor:
     """
     The fraction of each voxel still available to water, ``1 - occupancy``.
 
-    Computed from `V` as given, so a caller can take it from the UNDAMAGED
-    specimen and hand it to :func:`solvate` after the specimen has been
-    damaged. A molecule occupies the same volume whatever its radiation
-    history, and the dose envelope conserves the potential's integral while
-    spreading it, so reading occupancy after damage admits ice into a solid
-    interior (peak core occupancy 1.00 -> 0.81 on 1A6M at 50 e-/A^2).
+    Computed from `V` as given. A damaged specimen reads it from the
+    undamaged potential and passes it through :func:`damaged_free_fraction`,
+    which filters the occupancy with the specimen's own envelope; reading the
+    occupancy off the damaged potential instead clamps after the envelope and
+    is not that filter.
 
     Stored as float16: a weight in [0, 1] multiplying the ice, where half
     precision costs ~5e-4 relative against a blur that is itself an
@@ -470,6 +646,67 @@ def free_fraction(
                 occ.neg_().add_(1.0).clamp_(0.0, 1.0).to(torch.float16)
             )
             del occ
+    return free
+
+
+def damaged_free_fraction(
+    free: torch.Tensor,
+    pixel_size: float,
+    dose: torch.Tensor,
+    pre_exposure: torch.Tensor | float = 0.0,
+    **envelope: Any,
+) -> torch.Tensor:
+    """
+    The free fraction of a specimen damaged by the dose envelope, in place.
+
+    The occupancy ``1 - free`` takes the envelope its specimen took. A
+    particle in ice is imaged through its potential less that of the water
+    it displaces, and the critical exposures of Grant & Grigorieff [1]_ were
+    measured on that contrast. With the envelope on the potential alone the
+    displaced water keeps its full depth, and where the two nearly cancel
+    the contrast fades several times faster than measured: a 70S ribosome
+    at 40 e-/A^2 kept 0.62 of its amplitude at 50-33 A where the envelope
+    is 0.92, and 0.78 with the occupancy filtered. The envelope preserves
+    the occupancy's mean, so the volume of water displaced is unchanged.
+
+    Parameters
+    ----------
+    free : torch.Tensor
+        :func:`free_fraction` of the undamaged specimen, ``(B, Z, Y, X)``;
+        overwritten.
+    pixel_size : float
+        Voxel size in Angstrom.
+    dose, pre_exposure : torch.Tensor or float
+        Per item or scalar, as given to
+        :func:`~specter.potential.apply_dose_damage` for the specimen.
+    **envelope
+        Its remaining keywords (``weighted``, ``voltage``, ``n_frames``,
+        ``frame_weights``, ``frame_weights_max_frequency``).
+
+    Returns
+    -------
+    torch.Tensor
+        `free` itself.
+
+    References
+    ----------
+    .. [1] Grant, T., & Grigorieff, N. (2015). Measuring the optimal exposure for
+       single particle cryo-EM using a 2.6 Å reconstruction of rotavirus VP6.
+       *eLife*, 4, e06980. https://doi.org/10.7554/eLife.06980
+    """
+    dose_t = torch.as_tensor(dose, dtype=torch.float32).reshape(-1)
+    pre_t = torch.as_tensor(pre_exposure, dtype=torch.float32).reshape(-1)
+    for b in range(free.shape[0]):
+        occ = free[b].float().neg_().add_(1.0)
+        apply_dose_damage(
+            occ,
+            pixel_size,
+            dose_t[b if dose_t.numel() > 1 else 0],
+            pre_t[b if pre_t.numel() > 1 else 0],
+            **envelope,
+        )
+        free[b] = occ.neg_().add_(1.0).clamp_(0.0, 1.0).to(free.dtype)
+        del occ
     return free
 
 

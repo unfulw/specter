@@ -72,6 +72,7 @@ from typing import Literal
 import psutil
 import torch
 
+from .options import PoseMode
 from .scattering._kernels import _MULTISLICE_SLICE_CHUNK
 
 __all__ = [
@@ -115,6 +116,24 @@ _TEMPLATE_COPIES = 4.0
 
 #: Everything that scales with neither: CUDA context, model buffers, k-grids.
 _FIXED_OVERHEAD_BYTES = 350_000_000
+
+#: The streamed path (:meth:`specter.imaging.Specimen._slabs`): what a
+#: particle holds across the whole multislice pass is its three posed fields
+#: in the template's box (`_STREAMED_TEMPLATE_COPIES_PER_PARTICLE` unpadded
+#: template volumes), its unpadded ice column, and the slabs of the segment
+#: being built (`_STREAMED_SLAB_COPIES` padded slabs of
+#: `_STREAMED_SLAB_SLICES` slices). The ice draw's working set (the deltas
+#: canvas, the exposure filter's transform and the splat) is paid once, as
+#: `_STREAMED_ICE_COLUMN_COPIES` columns plus `_STREAMED_SPLAT_BYTES`.
+#: Measured on an L40 (dev/perf: 8b0x at 0.731 A, crowded, damaged,
+#: inelastic absorption, 128-512 px, box-deep to 1250 A of ice, batch 1 and
+#: 4): the model is 1.05-2.4x the measured peak, above it at every point
+#: and furthest at small boxes, where the saturation bound decides anyway.
+_STREAMED_TEMPLATE_COPIES_PER_PARTICLE = 3.0
+_STREAMED_SLAB_COPIES = 5.0
+_STREAMED_SLAB_SLICES = 64
+_STREAMED_ICE_COLUMN_COPIES = 3.0
+_STREAMED_SPLAT_BYTES = 800_000_000
 
 #: float32 -- the dtype the potential/ice volumes are built in.
 _BYTES_PER_ELEMENT = 4
@@ -175,6 +194,9 @@ def estimate_peak_bytes(
     pad_nxy: int,
     oversample: int = 1,
     ice: bool = True,
+    rotate_mode: PoseMode | None = "real",
+    device: str | torch.device | None = None,
+    streamed: bool = False,
 ) -> int:
     """
     Estimate peak memory for one forward pass of the particle pipeline.
@@ -196,6 +218,24 @@ def estimate_peak_bytes(
     ice : bool, optional
         Whether the run solvates (an icemaker is set), which adds the ice
         path's own working set. Default True.
+    rotate_mode : PoseMode or None, optional
+        How the template is posed. ``"exact"`` adds its NUFFT plan, held on
+        the device outside torch's allocator (1 GiB at a 256 box); its
+        per-particle workspace (the posed volume, the half-spectrum and a
+        chunk's points) is within the trilinear grid's fitted copies.
+        ``"surface"`` and None (paired with the scattering model at scatter
+        time, so either NUFFT) are charged the same plan; ``"surface"``
+        never forms the posed volume, so the estimate is high for it, which
+        is the side it is biased to. Default ``"real"``.
+    device : str or torch.device, optional
+        The device the forward runs on, whose memory sets the exact
+        rotation's upsampling factor and so its plan's size. Default: the
+        current CUDA device when there is one, else the CPU.
+    streamed : bool, optional
+        Whether the volume is built a segment at a time as the beam reaches
+        it (:meth:`specter.imaging.Specimen._slabs`), so that no padded
+        canvas of the full depth exists; see `_STREAMED_SLAB_COPIES` for the
+        model. Default False.
 
     Returns
     -------
@@ -218,8 +258,40 @@ def estimate_peak_bytes(
         * _BYTES_PER_ELEMENT
     )
     ice_column = max(nz - nxy, 0) * nxy**2 * _BYTES_PER_ELEMENT if ice else 0
+    plan = 0
+    if rotate_mode not in ("real", "fourier"):
+        from .rotations._exact import plan_bytes
+
+        plan = plan_bytes((nxy, nxy, nxy), device)
+    if streamed:
+        column = nz * nxy**2 * _BYTES_PER_ELEMENT if ice else 0
+        slab = _STREAMED_SLAB_SLICES * pad_nxy**2 * _BYTES_PER_ELEMENT
+        chunk = (
+            _FINE_GRID_COMPLEX_COPIES
+            * _MULTISLICE_SLICE_CHUNK
+            * (oversample * pad_nxy) ** 2
+            * 2
+            * _BYTES_PER_ELEMENT
+        )
+        per_particle = (
+            _STREAMED_TEMPLATE_COPIES_PER_PARTICLE * template_volume
+            + column
+            + _STREAMED_SLAB_COPIES * slab
+            + chunk
+        )
+        once = (
+            _STREAMED_ICE_COLUMN_COPIES * column + _STREAMED_SPLAT_BYTES if ice else 0
+        )
+        return int(
+            plan
+            + batchsize * per_particle
+            + once
+            + _TEMPLATE_COPIES * template_volume
+            + _FIXED_OVERHEAD_BYTES
+        )
     return int(
-        _PADDED_COPIES_PER_PARTICLE * batchsize * padded_volume
+        plan
+        + _PADDED_COPIES_PER_PARTICLE * batchsize * padded_volume
         + _TEMPLATE_COPIES_PER_PARTICLE * batchsize * template_volume
         + _TEMPLATE_COPIES * template_volume
         + batchsize * fine_grid
@@ -268,6 +340,8 @@ def recommend_batchsize(
     n_particles: int | None = None,
     oversample: int = 1,
     ice: bool = True,
+    rotate_mode: PoseMode | None = "real",
+    streamed: bool = False,
 ) -> int:
     """
     Largest batch size worth running on `device`, given the free memory there.
@@ -303,6 +377,8 @@ def recommend_batchsize(
         *smallest*-free device: every rank builds the same-sized batch.
     n_particles : int, optional
         Total particles in the run. A batch never needs to exceed this.
+    oversample, ice, rotate_mode, streamed
+        As in :func:`estimate_peak_bytes`.
 
     Returns
     -------
@@ -319,8 +395,9 @@ def recommend_batchsize(
     )
     budget = free_bytes * fraction
 
-    overhead = estimate_peak_bytes(0, nxy, nz, pad_nxy, oversample, ice)
-    per_particle = estimate_peak_bytes(1, nxy, nz, pad_nxy, oversample, ice) - overhead
+    args = (nxy, nz, pad_nxy, oversample, ice, rotate_mode, device, streamed)
+    overhead = estimate_peak_bytes(0, *args)
+    per_particle = estimate_peak_bytes(1, *args) - overhead
     batchsize = int(math.floor((budget - overhead) / per_particle))
 
     # Past saturation a bigger batch is not faster, so this is a ceiling on

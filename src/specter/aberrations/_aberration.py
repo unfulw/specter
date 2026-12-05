@@ -9,13 +9,14 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-import lightning as L
+from .._device_module import DeviceModule
 
 from . import _envelopes as env
 from . import _functions as fn
+from .._defaults import DELTA_I_I, DELTA_V_V, ENERGY_SPREAD_EV
 from ..constants import energy_to_wavelength
 from ..fft import fft2, ifft2
-from specter.options import AberrationModel
+from specter.options import AberrationModel, PhasePlate
 
 # Keys read out of the per-batch `ctf_params` dict passed to `forward()` --
 # see `Aberration.transfer_function`. Never constructor arguments -- `bfactor`
@@ -42,7 +43,7 @@ _CTF_PARAM_NAMES = frozenset(
 )
 
 
-class Aberration(L.LightningModule):
+class Aberration(DeviceModule):
     """
     An aberration module to apply microscopy aberrations to the 2D exitwaves,
     following the conventions of Kirkland [1]_ and Penczek [2]_.
@@ -111,6 +112,15 @@ class Aberration(L.LightningModule):
         :meth:`forward` -- the same convenience and precedence offered by
         ``ExitWave.apply_ctf`` and ``Reconstructor``. None or 0.0
         means no envelope. Default None.
+    phase_plate : {"ideal", "volta"}, optional
+        How ``phaseshift`` reaches each frequency. ``"ideal"`` (default)
+        shifts every frequency but DC by the full amount. ``"volta"``
+        shifts frequency k by ``phaseshift * (1 - exp(-k^2 / (2 r^2)))``
+        (see :func:`specter.aberrations.phaseshift`). ``"laser"`` is
+        refused: only the torch-ctf backend models it.
+    phase_plate_cuton : float, optional
+        The Volta cut-on r in 1/Å, ``"volta"`` only. None takes 0.005, the
+        default of Parakeet 0.4.7.
 
     Notes
     -----
@@ -142,12 +152,14 @@ class Aberration(L.LightningModule):
         specimen_absorption: bool = True,
         convergence_angle: float | None = None,
         cc: float | None = None,
-        energy_spread: float = 0.7,
-        deltaV_V: float = 0.06e-6,
-        deltaI_I: float = 0.01e-6,
+        energy_spread: float = ENERGY_SPREAD_EV,
+        deltaV_V: float = DELTA_V_V,
+        deltaI_I: float = DELTA_I_I,
         dose_envelope: bool = False,
         dose_weighted: bool = True,
         bfactor: float | torch.Tensor | None = None,
+        phase_plate: PhasePlate = "ideal",
+        phase_plate_cuton: float | None = None,
         progressbars: bool = True,
         **kwargs: Any,
     ):
@@ -204,6 +216,14 @@ class Aberration(L.LightningModule):
         self.deltaI_I = deltaI_I
         self.dose_envelope = dose_envelope
         self.dose_weighted = dose_weighted
+        if phase_plate == "laser":
+            raise ValueError(
+                "phase_plate='laser' needs aberration_backend='torch_ctf': "
+                "aberrations.Aberration has no laser-phase-plate model"
+            )
+        self.phase_plate, self.phase_plate_cuton = fn.resolve_phase_plate(
+            phase_plate, phase_plate_cuton, None
+        )
 
         if bfactor is None:
             self.bfactor: torch.Tensor | None = None
@@ -281,7 +301,12 @@ class Aberration(L.LightningModule):
             phaseshift = ctf_params.get("phaseshift", self.zero).view(-1, 1, 1)
             alpha = torch.as_tensor(self.alpha) if needs_amp_contrast_offset else None
             chi = chi + fn.phaseshift(
-                phaseshift, self.k, self.n_pixels, self.aberration_model, alpha=alpha
+                phaseshift,
+                self.k,
+                self.n_pixels,
+                self.aberration_model,
+                alpha=alpha,
+                cuton=self.phase_plate_cuton,
             )
 
         # --- Beam tilt ---
@@ -378,13 +403,19 @@ class Aberration(L.LightningModule):
         -----
         Applies transfer function in Fourier space:
         ψ_aberrated = FFT⁻¹[FFT[ψ] * T(CTF)]
+
+        The linear model returns ``-Re(ψ_aberrated)``: with ``chi`` negative
+        for underfocus and the ``acos(alpha)`` offset, ``Re[exp(-i chi')]`` is
+        ``cos(gamma - acos(alpha))``, the negative of the weak-phase CTF
+        ``-sqrt(1 - alpha^2) sin(gamma) - alpha cos(gamma)``. Without the sign
+        the linear image would be the exact negative of every other model's.
         """
         if self.bfactor is not None:
             ctf_params = {**ctf_params, "bfactor": self.bfactor}
-        self.tf = self.transfer_function(ctf_params)
-        aberrated_exitwaves = ifft2(fft2(exitwave) * self.tf)
+        tf = self.transfer_function(ctf_params)
+        aberrated_exitwaves = ifft2(fft2(exitwave) * tf)
         if self.aberration_model == "linear":
-            return torch.real(aberrated_exitwaves)
+            return -torch.real(aberrated_exitwaves)
         elif self.aberration_model == "nonlinear":
             return aberrated_exitwaves
         else:

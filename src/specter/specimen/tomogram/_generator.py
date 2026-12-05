@@ -40,7 +40,7 @@ move on"). Two consequences of the approximate stages:
   rendered before protein packing purely so the packer can avoid them.
 
 Membranes: each :class:`MembraneInstance` has its own `MembraneGenerator`
-(potentially a different `shape_backend`), renders in its own centered
+(potentially a different `kind`), renders in its own centered
 local frame on a working grid auto-sized to the organelle, and is
 max-merged into the shared canvas at a `position_xyz` resolved by
 `pack_hard_spheres_3d` (treating the instance as a bounding sphere against
@@ -49,8 +49,7 @@ regions are classified once on the composite; `classify_membrane_regions`'s
 connected-components approach handles several disjoint compartments
 without special-casing. An instance whose `clipped_at_boundary` is set
 after generation (its local grid was too small for what was drawn) is
-dropped with a warning; the bounding-sphere check is necessarily
-approximate for `swept_spline`'s wandering shape.
+dropped with a warning.
 
 Labels: `membrane_labels` records which membrane instance a shell voxel
 belongs to; `instance_labels` records which protein object a voxel belongs
@@ -73,12 +72,11 @@ from typing import Literal
 import numpy as np
 import torch
 
-from ...config import ScalarOrRange
+from ..._scalar_range import ScalarOrRange
 from ...arrays import count_nonzero_chunked
-from ...crowding import insert_particles_into_micrograph
+from ...arrays import insert_particles_into_micrograph
 from ...pdb import DEFAULT_PDB_CACHE_DIR, PDB, canonical_pdb_source
-from ...potential import PotentialBuilder
-from ...rotations import build_affine_matrix, random_rotation_matrix
+from ...rotations import build_affine_matrix
 from .._carbon import CarbonFilmGenerator, CarbonFilmSpec, edge_hole_center
 from .._grid import BeadGenerator
 from .._parallel_render import (
@@ -110,9 +108,17 @@ from ._helpers import (
     _downsample_mask_maxpool,
     _insert_instance_labels,
     _insert_rotated_copies,
+    _stage_seed,
     _wants_atom_species,
+    SEED_BEAD_PACKING,
+    SEED_BEAD_RADII,
+    SEED_CARBON_FILM,
+    SEED_CARBON_HOLES,
+    SEED_FILLER_POOL,
+    SEED_PROTEIN_PACKING,
     resolve_accumulator_device,
 )
+from ...random_seed import derive_seed
 from ._specs import (
     BeadPlacement,
     MembraneInstance,
@@ -164,6 +170,12 @@ class TomogramSpecimenGenerator(
     target_shape : tuple of int
         Shared tomogram canvas shape, `(Z, Y, X)` voxels -- every instance
         composites into this same grid.
+    field_of_view : tuple of int, optional
+        `(Y, X)` voxels of the centred part of the canvas that will be
+        imaged, when the canvas was built wider than it for a tilt series
+        (`specter.tilt.volume_shape_for_tilt`). The carbon film's
+        `edge_fraction` is a fraction of this field, and the film carries on
+        past it to the canvas' edge. Default: the whole canvas.
     voxel_size : float
         Shared voxel size, Å -- must match every instance's own
         `generator.voxel_size`.
@@ -307,7 +319,8 @@ class TomogramSpecimenGenerator(
         Number of cytosol/lumen `protein_specs` species rendered/fetched
         concurrently (`_render_species_pool`'s own `PotentialBuilder`
         templates on threads, and `generate()`'s PDB preload on processes
-        above `_MIN_SOURCES_FOR_PROCESS_POOL`). Default 1: fully serial,
+        when the estimated parse work pays for the pool's spawn cost; see
+        `_parallel_render._process_pool_is_worth_it`). Default 1: fully serial,
         identical to the pre-parallel behaviour. `"auto"` resolves via
         `recommend_render_workers(len(protein_specs))` -- min(n_species, 8),
         the measured sweet spot from a full production-scale sweep (see
@@ -446,6 +459,7 @@ class TomogramSpecimenGenerator(
         progressbars: bool = True,
         accumulator_device: str | torch.device | Literal["auto"] | None = None,
         retain_membrane_fields: bool = True,
+        field_of_view: tuple[int, int] | None = None,
     ):
         if (
             not protein_specs
@@ -472,6 +486,11 @@ class TomogramSpecimenGenerator(
                 )
         self.membrane_instances = membrane_instances
         self.target_shape = target_shape
+        self.field_of_view: tuple[int, int] = (
+            (target_shape[1], target_shape[2])
+            if field_of_view is None
+            else (int(field_of_view[0]), int(field_of_view[1]))
+        )
         self.voxel_size = voxel_size
         self.protein_specs = protein_specs
         self.filament_specs = filament_specs or []
@@ -565,11 +584,6 @@ class TomogramSpecimenGenerator(
         torch.Tensor
             Shape `target_shape`, dtype float32.
         """
-        if self.seed is not None:
-            torch.manual_seed(
-                self.seed
-            )  # random_rotation_matrix has no generator= param
-
         # Per-run outputs: a second generate() must not append to the first's.
         self.bead_instances = []
 
@@ -908,7 +922,7 @@ class TomogramSpecimenGenerator(
                 species_ratios,
                 self.occupancy_fraction,
                 region_volume_a3,
-                seed=self.seed,
+                seed=_stage_seed(self.seed, SEED_FILLER_POOL),
                 species_volumes=pool_volumes,
             )
 
@@ -992,15 +1006,18 @@ class TomogramSpecimenGenerator(
         carbon_gen = CarbonFilmGenerator(
             voxel_size=voxel_size,
             parameterization=self.bulk_parameterization,
-            seed=self.seed,
+            seed=_stage_seed(self.seed, SEED_CARBON_FILM),
             device=volume.device,
         )
-        grid_rng = np.random.default_rng(self.seed)
+        grid_rng = np.random.default_rng(_stage_seed(self.seed, SEED_CARBON_HOLES))
         edge_fraction = carbon_film_spec.edge_fraction
         if isinstance(edge_fraction, tuple):
             edge_fraction = grid_rng.uniform(*edge_fraction)
+        # Solved on the field of view, whose centre is the canvas' own: the
+        # strip is `edge_fraction` of what is imaged, and on a canvas built
+        # wider than that the film continues to its edge.
         hole_center = edge_hole_center(
-            target_shape=target_shape,
+            target_shape=(target_shape[0], *self.field_of_view),
             voxel_size=voxel_size,
             hole_radius=carbon_film_spec.hole_radius,
             edge_fraction=edge_fraction,
@@ -1066,7 +1083,7 @@ class TomogramSpecimenGenerator(
         # Radii are drawn here, before packing, so each bead's own size is
         # what the collision test reserves room for.
         rng = torch.Generator().manual_seed(
-            0 if self.seed is None else int(self.seed) + 991
+            0 if self.seed is None else derive_seed(self.seed, SEED_BEAD_RADII)
         )
         radii = torch.cat(
             [
@@ -1086,7 +1103,7 @@ class TomogramSpecimenGenerator(
                 radii,
                 box,
                 gap=self.gap,
-                seed=self.seed,
+                seed=_stage_seed(self.seed, SEED_BEAD_PACKING),
                 device="cpu",  # see self.device's own docstring
                 exclusion_distance_field=exclusion_field,
                 field_voxel_size=field_voxel_size,
@@ -1136,7 +1153,9 @@ class TomogramSpecimenGenerator(
         # so there is no shared template to batch over.
         for i in range(n_placed):
             bead = bead_gen.generate(
-                radius=float(accepted_radii[i]), offset_xyz=remainder[i]
+                radius=float(accepted_radii[i]),
+                generator=None if self.seed is None else rng,
+                offset_xyz=remainder[i],
             )
             volume = insert_particles_into_micrograph(
                 bead.density.to(volume.device).unsqueeze(0),
@@ -1304,7 +1323,7 @@ class TomogramSpecimenGenerator(
             pool_factor=factor,
             canvas_shape=canvas_shape,
             max_retries=self.packing_max_retries,
-            seed=self.seed,
+            seed=_stage_seed(self.seed, SEED_PROTEIN_PACKING),
             device=self.device,
             clip_axes=self.clip_axes,
         )
@@ -1336,21 +1355,20 @@ class TomogramSpecimenGenerator(
         `coordinates` replaces ``pdb.coordinates`` (default None: use them
         as-is); filament rendering passes principal-axis-aligned ones.
         """
+        # Imported here: specter.imaging imports this package.
+        from ...imaging import Structure
+
         n = estimate_protein_box_size(pdb.max_diameter, voxel_size)
-        builder = PotentialBuilder(
-            n_xyz=n,
-            dx=voxel_size,
-            atomic_numbers=pdb.atomic_numbers,
-            progressbars=False,
-            parameterization=self.parameterization,
-            # A replacement `coordinates` is rotation-only, so species stay
-            # aligned with coordinates.
-            atom_species=pdb.atom_species,
-            b_factors=pdb.b_factors if self.use_deposited_bfactors else None,
-        ).to(device)
-        if coordinates is None:
-            coordinates = pdb.coordinates
-        return builder.forward(coordinates, method="analytic").to(self.device)
+        # A replacement `coordinates` is rotation-only, so species stay
+        # aligned with coordinates.
+        template = Structure(pdb, self.parameterization).render(
+            voxel_size,
+            n,
+            coordinates=coordinates,
+            use_deposited_bfactors=self.use_deposited_bfactors,
+            device=device,
+        )
+        return template.potential.to(self.device)
 
     def _render_species_pool(
         self,
@@ -1364,7 +1382,8 @@ class TomogramSpecimenGenerator(
         location: str,
         voxel_size: float,
         role: Literal["target", "filler"] = "target",
-        rotations: torch.Tensor | None = None,
+        *,
+        rotations: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
         active_species_i = [
             species_i
@@ -1424,15 +1443,12 @@ class TomogramSpecimenGenerator(
                         f"{location}, {role})"
                     ),
                 )
-                if rotations is not None:
-                    # Shape-based packing already committed to an
-                    # orientation per instance -- that rotation IS part of
-                    # the collision result, so re-drawing here would render
-                    # a volume that does not match the geometry the packer
-                    # actually tested (overlaps, and picks that miss).
-                    R = rotations[mask].to(self.device)
-                else:
-                    R = random_rotation_matrix(n_instances, device=self.device)
+                # Shape-based packing already committed to an orientation
+                # per instance -- that rotation IS part of the collision
+                # result, so re-drawing here would render a volume that does
+                # not match the geometry the packer actually tested
+                # (overlaps, and picks that miss).
+                R = rotations[mask].to(self.device)
                 if R.dim() == 2:
                     R = R.unsqueeze(0)
                 theta = build_affine_matrix(R)

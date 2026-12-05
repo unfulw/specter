@@ -42,7 +42,7 @@ class MicrotubuleInstance:
     Attributes
     ----------
     tube_id : int
-        Index of this microtubule within its species.
+        Index of this microtubule among every one placed.
     code : str
         Dimer structure the tube was built from.
     axis_xyz : torch.Tensor
@@ -141,6 +141,8 @@ def microtubule_axis_path(
     Parameters
     ----------
     spec : MicrotubuleSpec
+        The microtubule; supplies the lattice's dimer repeat (the step
+        between rings) and, if set, ``bend_radius``.
     n_rings : int
         Number of rings (dimer repeats) along the tube.
     origin_xyz : torch.Tensor
@@ -148,6 +150,8 @@ def microtubule_axis_path(
     direction_xyz : torch.Tensor
         Overall direction, shape ``(3,)``.
     generator : torch.Generator, optional
+        Random generator for the path's turns, or for the bend plane when
+        ``spec.bend_radius`` is set. Default None (torch's global RNG).
 
     Returns
     -------
@@ -199,6 +203,7 @@ def build_tube_instances(
     axis_xyz : torch.Tensor
         Axis points, shape ``(n_rings, 3)``.
     lattice : TubeLattice
+        Surface lattice: protofilament count, wall radius and stagger.
 
     Returns
     -------
@@ -272,6 +277,7 @@ def place_microtubules(
     Parameters
     ----------
     specs : list of MicrotubuleSpec
+        Microtubule species to place; each contributes ``n_copies`` tubes.
     target_shape : tuple of int
         Specimen volume shape ``(Z, Y, X)``, voxels.
     voxel_size : float
@@ -303,13 +309,15 @@ def place_microtubules(
     instances: list[FilamentInstance] = []
     tubes: list[MicrotubuleInstance] = []
 
+    # Numbered across specs, so no two tubes share an id.
+    tube_id = 0
     for spec in specs:
         lattice = spec.lattice()
         code = spec.code or extract_mt_dimer(pdb_cache_dir=pdb_cache_dir)
         length = spec.length if spec.length is not None else diagonal
         n_rings = max(2, int(round(length / lattice.dimer_repeat)))
 
-        for tube_id in range(spec.n_copies):
+        for _ in range(spec.n_copies):
             origin = torch.rand(3, generator=generator) * extent_xyz
             direction = _sample_direction(
                 length, extent_xyz, spec.confine_to_slab, generator
@@ -323,5 +331,6 @@ def place_microtubules(
                     tube_id=tube_id, code=code, axis_xyz=axis, lattice=lattice
                 )
             )
+            tube_id += 1
 
     return instances, tubes

@@ -1,6 +1,6 @@
 """
 What `Ghostbuster` and `TomogramGhostbuster` share once their data is loaded:
-driving a Lightning `Trainer` over a reconstructor, and the binned quick run.
+fitting a reconstructor (`_training.fit`), and the binned quick run.
 """
 
 from __future__ import annotations
@@ -9,17 +9,18 @@ from ..progress import console
 
 from typing import Any, Sequence, TypeVar
 
-import lightning as L
 import torch
+from torch import nn
 
-from ._run_helpers import build_trainer, resolve_device
+from ._run_helpers import torch_devices
+from ._training import fit
 
-_M = TypeVar("_M", bound=L.LightningModule)
+_M = TypeVar("_M", bound=nn.Module)
 
 
 class _GhostbusterBase:
     """
-    Trainer plumbing for the two end-to-end reconstruction pipelines.
+    Training plumbing for the two end-to-end reconstruction pipelines.
 
     Subclasses set ``_images`` (the observed stack, ``(N, Y, X)``),
     ``_voxel_size``, ``epochs``, ``batchsize`` and ``precision`` in their
@@ -34,9 +35,12 @@ class _GhostbusterBase:
 
     @staticmethod
     def _device_label(device: int | Sequence[int] | str) -> str:
-        """``"GPU 0"``, ``"GPU [0, 1]"`` or ``"CPU"``, for the run banner."""
-        use_gpu, ids = resolve_device(device)
-        return f"GPU {ids}" if use_gpu else "CPU"
+        """``"GPU 0"``, ``"GPU [0, 1]"``, ``"CPU"`` or ``"CPU x2"``, for the run banner."""
+        devices = torch_devices(device)
+        if devices[0].type == "cpu":
+            return "CPU" if len(devices) == 1 else f"CPU x{len(devices)}"
+        ids = [d.index for d in devices]
+        return f"GPU {ids[0]}" if len(ids) == 1 else f"GPU {ids}"
 
     def _fit(
         self,
@@ -48,10 +52,14 @@ class _GhostbusterBase:
         callbacks: list[Any] | None,
     ) -> _M:
         """Train ``model`` on ``loader`` for ``epochs`` and return it."""
-        use_gpu, ids = resolve_device(device)
-        trainer = build_trainer(use_gpu, ids, epochs, precision, callbacks)
-        trainer.fit(model, loader)
-        return model
+        return fit(
+            model,
+            loader,
+            max_epochs=epochs,
+            device=device,
+            precision=precision,
+            callbacks=callbacks,
+        )
 
     def _bin_images(self, bin_factor: int) -> tuple[torch.Tensor, float]:
         """
@@ -69,7 +77,7 @@ class _GhostbusterBase:
         return images, self._voxel_size * bin_factor
 
     @staticmethod
-    def _report_test_run(model: L.LightningModule, summary: str) -> None:
+    def _report_test_run(model: nn.Module, summary: str) -> None:
         """Print the closing line of a `test_run` with the volume's range."""
         v = model.V.detach()
         console.print(

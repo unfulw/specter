@@ -31,6 +31,7 @@ from ..potential import (
     WATER_COARSE_GRAIN_SIGMA_ANGSTROM,
     occupancy_blur_halo_voxels,
     potential_occupancy,
+    potential_occupancy_slabs,
 )
 import math
 import numpy as np
@@ -39,6 +40,7 @@ from typing import TYPE_CHECKING
 from ..arrays import soft_voxelize_coordinates_into
 from ..fft import spatial_convolve3d_same
 from ._bank import IceBank
+from ._helpers import GridSize
 from ._tiling import _SLAB_SPLAT_ATOMS
 from ._random import RandomIcemaker
 from specter.options import IceModel, ScatteringFactors
@@ -232,7 +234,7 @@ class IceSlabBlender:
 def resolve_icemaker(
     ice_model: IceModel | None,
     voxel_size: float,
-    nxy: int,
+    nxy: GridSize,
     nz: int,
     ice_cache_dir: str | None = None,
     icemaker: "IceBank | RandomIcemaker | None" = None,
@@ -254,8 +256,9 @@ def resolve_icemaker(
         ``'none'`` or ``None`` (no ice). Ignored when ``icemaker`` is given.
     voxel_size : float
         Voxel size in Å, used to construct a fresh ``RandomIcemaker``.
-    nxy : int
-        XY size in voxels, used to construct a fresh ``RandomIcemaker``.
+    nxy : int or sequence of int
+        XY size in voxels, or ``(ny, nx)`` for a volume that is not square,
+        used to construct a fresh ``RandomIcemaker``.
     nz : int
         Z size in voxels, used to construct a fresh ``RandomIcemaker``.
     ice_cache_dir : str, optional
@@ -296,6 +299,91 @@ def resolve_icemaker(
     raise ValueError(
         f"Unknown ice_model '{ice_model}'. Choose 'gd', 'random', or 'none'."
     )
+
+
+class DisplacedSolvent:
+    """
+    The mean potential of the solvent a dry specimen displaces.
+
+    A specimen in ice is imaged through its potential less that of the
+    water it displaces, and the dose envelope is measured on that contrast
+    (Grant & Grigorieff [1]_), so the envelope has to reach both. Damaging
+    the potential alone leaves the displaced water at its full depth, and
+    where the two nearly cancel the contrast fades several times faster
+    than the envelope. This is the field to take out of the specimen before
+    it is damaged and to put back after: ``occupancy * mean * window``, with
+    ``mean`` the potential of the unweighted ice and ``window`` its profile.
+    The ice's own structure is in neither term and is never filtered.
+
+    The occupancy is held at half precision, on the specimen's device.
+
+    Parameters
+    ----------
+    dry : torch.Tensor
+        The undamaged specimen without its ice, ``(B, Z, Y, X)``, in volts.
+    voxel_size : float
+        In Angstrom.
+    solvent_total : float
+        The sum over voxels of the ice the blend added to `dry`, which fixes
+        ``mean``: the blend weights the ice by ``1 - occupancy``.
+    full_potential : float or torch.Tensor, optional
+        The occupancy reference the blend used.
+    profile : IceProfile, optional
+        The profile the blend confined the ice to.
+    device : torch.device or str, optional
+        Where the occupancy blur runs. Default `dry`'s own.
+
+    References
+    ----------
+    .. [1] Grant, T., & Grigorieff, N. (2015). Measuring the optimal exposure for
+       single particle cryo-EM using a 2.6 Å reconstruction of rotavirus VP6.
+       *eLife*, 4, e06980. https://doi.org/10.7554/eLife.06980
+    """
+
+    def __init__(
+        self,
+        dry: torch.Tensor,
+        voxel_size: float,
+        solvent_total: float,
+        full_potential: float | torch.Tensor = FULL_OCCUPANCY_POTENTIAL_V,
+        profile: "IceProfile | None" = None,
+        device: torch.device | str | None = None,
+    ) -> None:
+        nz, ny, nx = dry.shape[-3:]
+        self.voxel_size = voxel_size
+        self.profile = profile
+        self.chunk = max(1, 2**24 // (ny * nx))
+        self.occupancy = torch.empty(dry.shape, dtype=torch.float16, device=dry.device)
+        free = 0.0
+        for z0, z1, occ in potential_occupancy_slabs(
+            dry, voxel_size, self.chunk, full_potential=full_potential, device=device
+        ):
+            room = 1.0 - occ
+            window = self._window(z0, z1, occ.device)
+            free += float((room if window is None else room * window).sum())
+            self.occupancy[..., z0:z1, :, :] = occ.to(dry.device, torch.float16)
+            del occ, room
+        self.mean = solvent_total / free if free > 0.0 else 0.0
+
+    def _window(self, z0: int, z1: int, device: torch.device) -> torch.Tensor | None:
+        if self.profile is None:
+            return None
+        nz, _, nx = self.occupancy.shape[-3:]
+        return self.profile.window(
+            nz, nx, self.voxel_size, z_slice=slice(z0, z1), device=device
+        )
+
+    def add_(self, V: torch.Tensor, sign: float = 1.0) -> torch.Tensor:
+        """Add `sign` times the displaced solvent to `V`, in place."""
+        nz = V.shape[-3]
+        for z0 in range(0, nz, self.chunk):
+            z1 = min(z0 + self.chunk, nz)
+            term = self.occupancy[..., z0:z1, :, :].to(V.device, V.dtype)
+            window = self._window(z0, z1, V.device)
+            if window is not None:
+                term = term * window
+            V[..., z0:z1, :, :].add_(term, alpha=sign * self.mean)
+        return V
 
 
 def blend_ice_into_volume(
@@ -374,8 +462,29 @@ def blend_ice_into_volume(
     torch.Tensor
         ``V`` with ice added at masked voxels; same shape/dtype/device.
         ``V`` itself when ``inplace``, a new tensor otherwise.
+
+    Raises
+    ------
+    ValueError
+        If ``V`` is not square in XY and an `IceProfile` is given, which is
+        built for a square field, or if a `RandomIcemaker` was built for a
+        grid other than ``V``'s.
     """
-    batchsize, nz, nxy, _ = V.shape
+    batchsize, nz, ny, nxy = V.shape
+    if ny != nxy and profile is not None:
+        raise ValueError(
+            f"a {ny} x {nxy} (Y, X) volume takes ice that fills its box; an "
+            "IceProfile needs a square one"
+        )
+    if isinstance(icemaker, RandomIcemaker) and (
+        icemaker.nz,
+        icemaker.ny,
+        icemaker.n,
+    ) != (nz, ny, nxy):
+        raise ValueError(
+            f"the RandomIcemaker was built for a {icemaker.nz} x {icemaker.ny} x "
+            f"{icemaker.n} (Z, Y, X) grid, and the volume is {nz} x {ny} x {nxy}"
+        )
     if (
         isinstance(icemaker, IceBank)
         and V.device.type == "cpu"
@@ -421,7 +530,7 @@ def blend_ice_into_volume(
         # fit there (`MicrographSpecimenGenerator`'s `move_to_cpu`), building
         # the ice on the GPU anyway defeats that and OOMs.
         ice = icemaker.generate_big_ice(
-            n=nxy,
+            n=(ny, nxy),
             dx=voxel_size,
             nz=nz,
             batchsize=batchsize,
@@ -436,7 +545,7 @@ def blend_ice_into_volume(
         # Chunked in z so the (nz, nxy, nxy) window never exists in full
         # alongside the ice volume it multiplies -- at micrograph_size both are
         # gigabytes. The chunk holds ~64 MB of float32.
-        chunk = max(1, 2**24 // (nxy * nxy))
+        chunk = max(1, 2**24 // (ny * nxy))
         for start in range(0, nz, chunk):
             sl = slice(start, min(start + chunk, nz))
             ice[:, sl] *= profile.window(
@@ -455,7 +564,7 @@ def blend_ice_into_volume(
     # so a slab needs nothing but itself. (A rule relative to `V.max()`
     # would make the whole volume's contents an input to every voxel's ice.)
     out = V if inplace else V.clone()
-    chunk = max(1, 2**24 // (nxy * nxy))
+    chunk = max(1, 2**24 // (ny * nxy))
     blender = IceSlabBlender(
         voxel_size, full_potential=full_potential, sigma_angstrom=sigma_angstrom
     )
@@ -548,6 +657,7 @@ def _blend_ice_slabwise(
     slab_voxels: int = 2**27,
     absorption: AbsorptionTarget | None = None,
     ice_filter: Callable[[torch.Tensor], None] | None = None,
+    slab_molecules: int = 2**26,
 ) -> torch.Tensor:
     """
     :func:`blend_ice_into_volume` for one host-resident volume, slab by slab
@@ -565,7 +675,7 @@ def _blend_ice_slabwise(
     Parameters
     ----------
     V : torch.Tensor
-        Shape ``(1, nz, n, n)``, on the host; modified in place.
+        Shape ``(1, nz, ny, n)``, on the host; modified in place.
     bank : IceBank
         On the compute device.
     voxel_size : float
@@ -575,6 +685,9 @@ def _blend_ice_slabwise(
     slab_voxels : int, optional
         Voxels per slab core; the working canvases are a few times this.
         Default ``2**27`` (0.5 GB of float32).
+    slab_molecules : int, optional
+        Molecules per slab core, the other bound on a slab: its coordinates
+        are moved to the device whole. Default ``2**26`` (0.8 GB).
     absorption, ice_filter
         As for :func:`blend_ice_into_volume`. A filter needs the whole ice
         canvas at once, which this path otherwise never holds: the ice slabs
@@ -588,7 +701,7 @@ def _blend_ice_slabwise(
         `V`.
     """
     assert V.shape[0] == 1
-    _, nz, n, _ = V.shape
+    _, nz, ny, n = V.shape
     device = bank.device
     dx = voxel_size
     kernel = bank._get_kernel(dx).to(device)
@@ -597,7 +710,6 @@ def _blend_ice_slabwise(
         dx, full_potential=full_potential, sigma_angstrom=sigma_angstrom
     )
     halo = max(kr, blender.halo) + 1
-    chunk = max(1, min(slab_voxels // (n * n), nz))
 
     # Every molecule of the canvas, bucketed by slab and parked on the host:
     # a micrograph canvas holds ~3e8 of them (3 GB of float32), and a slab
@@ -606,8 +718,14 @@ def _blend_ice_slabwise(
     # for 3e8 on the host, against 37 s for a full sort of the z values),
     # and the exact z window is applied on the device per slab.
     pos = bank.big_ice_positions(
-        n, dx, nz, relax_steps=relax_steps, device=device, to_host=True
+        (ny, n), dx, nz, relax_steps=relax_steps, device=device, to_host=True
     )
+    # A slab is bounded by its molecules as well as its voxels: a voxel holds
+    # 0.03 waters at 1 A but 4 at 5 A, where a 6000 x 6000 x 1500 A
+    # tomogram's 1.8e9 molecules put 7 GB of coordinates in a slab of 2**27
+    # voxels. At 1 A the voxel bound is the smaller.
+    per_slice = max(1.0, len(pos) / nz)
+    chunk = max(1, min(slab_voxels // (ny * n), nz, int(slab_molecules / per_slice)))
     zv = pos[:, 2] / dx + nz // 2  # voxel z index, as the splat computes it
     n_buckets = -(-nz // chunk)
     key = (zv / chunk).floor().clamp_(0, n_buckets - 1).to(torch.int16).numpy()
@@ -621,7 +739,7 @@ def _blend_ice_slabwise(
         lo, hi = z0 - halo, z1 + halo
         depth = hi - lo
         coords = _slab_atoms(pos, offsets, chunk, nz, dx, lo, hi, device)
-        deltas = torch.zeros(depth, n, n, device=device)
+        deltas = torch.zeros(depth, ny, n, device=device)
         # In atom chunks: the splat's per-corner index set is ~30 bytes per
         # molecule, and a 4096-pixel slab holds tens of millions of them.
         for a0 in range(0, len(coords), _SLAB_SPLAT_ATOMS):

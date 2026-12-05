@@ -8,6 +8,13 @@ written once while both existed. Exact without ice. With ice, to float
 tolerance and without noise: the references were written while the CPU ice
 splat still accumulated in thread-scheduling order, so they carry ~1e-5 V of
 that noise, which Poisson counts would turn into different integers.
+
+Every case with ice was re-recorded from these objects on 2026-11-07, when
+`RandomIcemaker` began convolving its waters periodically (the generator's
+linear convolution left each face plane at 85-94% of the interior's
+potential): from then on they pin the objects, not the generator.
+The two cases that damage a specimen in ice were re-recorded on 2026-11-21,
+when the dose envelope began to act on its contrast against that ice.
 """
 
 from __future__ import annotations
@@ -73,6 +80,23 @@ def _reference(name: str) -> object:
     return torch.load(REFERENCES / f"imaging_micrograph_{name}.pt", weights_only=True)
 
 
+def _assert_rounding(got: torch.Tensor, want: torch.Tensor, noise: str | None) -> None:
+    """
+    Assert a stored reference is reproduced to float rounding.
+
+    The reference was rendered with the full-spectrum resampler; the
+    half-spectrum one moves an exit wave by about 2e-6, which in a
+    Poisson-sampled image crosses a count boundary on a few pixels.
+    """
+    if noise is None or got.is_complex():
+        scale = float(want.abs().max())
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5 * scale)
+        return
+    moved = got != want
+    assert moved.float().mean() < 2e-3
+    assert (got - want).abs().max() <= 1
+
+
 def _compare(
     reference: str,
     *,
@@ -120,12 +144,12 @@ def _compare(
     want = _reference(reference)
     assert isinstance(want, dict)
     if ice.model is None:
-        assert torch.equal(torch.cat(got), want["images"])
+        _assert_rounding(torch.cat(got), want["images"], noise)
     else:
         assert noise is None
         torch.testing.assert_close(torch.cat(got), want["images"], rtol=1e-5, atol=0)
     if keep_dry:
-        assert torch.equal(torch.cat(got_clean), want["clean"])
+        _assert_rounding(torch.cat(got_clean), want["clean"], None)
 
 
 def asdict_propagation(p: Propagation) -> dict:

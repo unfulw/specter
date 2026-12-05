@@ -17,8 +17,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
-from ..aberrations._functions import defocus_midplane_shift
-from ..arrays import pad_volume
+from ..aberrations import defocus_midplane_shift
+from ..arrays import pad_volume, padded_nxy
 from ..fft import RadialSpectrum, apply_radial_envelope_
 from ..ice import (
     IceBank,
@@ -27,11 +27,11 @@ from ..ice import (
     blend_ice_into_volume,
     resolve_icemaker,
 )
-from ..ice._blend import AbsorptionTarget
-from ..potential import absorption_potential, aperture_lowpass, dose_damage_envelope
+from ..ice._blend import AbsorptionTarget, DisplacedSolvent
+from ..potential import absorption_potential, aperture_lowpass
 from ..random_seed import derive_seed, seeded_rng
 from ..scattering import IterativeScattering
-from ..settings import Camera, Crowding, Ice, Optics, Packing, Propagation
+from ..settings import Crowding, Ice, Optics, Packing, Propagation
 from ..specimen import MicrographSpecimenGenerator
 from ..specimen._single_particle import AbsorptionRates
 from . import _stages as stages
@@ -48,18 +48,36 @@ class _DoseSeries:
     """
     A fixed specimen kept in the form each exposure's damage is made from.
 
-    The dose envelope on the specimen damages the dry specimen and not its
-    ice, and a pre-assembled volume is imaged at more than one exposure. It
-    is therefore held as the 3D spectrum of the dry specimen and the ice it
-    was blended with, from which the damaged volume for an exposure is
-    rendered, in place, with one inverse transform.
+    The dose envelope on the specimen damages the specimen's contrast and
+    not its ice, and a pre-assembled volume is imaged at more than one
+    exposure. It is therefore held as the 3D spectrum of what the envelope
+    acts on and the remainder of the volume, from which the damaged volume
+    for an exposure is rendered, in place, with one inverse transform. In
+    vacuum the envelope acts on the dry specimen. In ice it acts on the dry
+    specimen less the mean potential of the water it displaces, `displaced`
+    (:class:`~specter.ice._blend.DisplacedSolvent`), and the remainder is the
+    ice with that mean restored.
     """
 
     def __init__(
-        self, dry: torch.Tensor, volume: torch.Tensor, voxel_size: float
+        self,
+        dry: torch.Tensor,
+        volume: torch.Tensor,
+        voxel_size: float,
+        displaced: DisplacedSolvent | None = None,
     ) -> None:
-        self.spectrum = RadialSpectrum(dry[0], voxel_size)
-        self.solvent = None if volume is dry else volume - dry
+        if volume is dry:
+            self.spectrum = RadialSpectrum(dry[0], voxel_size)
+            self.solvent = None
+        else:
+            # One canvas throughout: the displaced solvent, then the
+            # contrast, then the remainder.
+            work = torch.zeros_like(dry)
+            if displaced is not None:
+                displaced.add_(work, -1.0)
+            work.add_(dry)
+            self.spectrum = RadialSpectrum(work[0], voxel_size)
+            self.solvent = work.neg_().add_(volume)
         self.rendered: tuple[float, float] | None = None
 
     def render(
@@ -74,15 +92,7 @@ class _DoseSeries:
         key = (dose, pre_exposure)
         if self.rendered == key:
             return
-        envelope = dose_damage_envelope(
-            dose,
-            pre_exposure,
-            weighted=exposure.weighted,
-            voltage=voltage,
-            n_frames=exposure.n_frames,
-            frame_weights=exposure.weights,
-            frame_weights_max_frequency=exposure.weights_max_frequency,
-        )
+        envelope = exposure.damage_envelope(dose, pre_exposure, voltage)
         with torch.no_grad():
             if self.spectrum.device != volume.device:
                 self.spectrum.to(volume.device)
@@ -151,8 +161,9 @@ class Sample:
         The untilted counterpart of :meth:`tilt_series`: ice is blended into
         the dry volume once, wherever it has little existing scattering
         potential, the mean-free-path field is read off the dry specimen,
-        and with `damaged` the specimen, not its ice, is damaged afresh for
-        each exposure :meth:`scatter` is given.
+        and with `damaged` the specimen's contrast against that ice, not
+        the ice, is damaged afresh for each exposure :meth:`scatter` is
+        given.
 
         Parameters
         ----------
@@ -176,6 +187,10 @@ class Sample:
             (``scattering_model``, ``alpha``, ``absorption_model``,
             ``oversample``, ``pad_fft``, ...); the absorption fields decide
             the field.
+        **settings
+            `Propagation`'s fields as keywords, from which the group is built
+            when `propagation` is not given; passing both raises
+            ``TypeError``.
 
         Returns
         -------
@@ -187,7 +202,7 @@ class Sample:
         maker = resolve_icemaker(
             ice.model,
             self.voxel_size,
-            nxy=volume.shape[-1],
+            nxy=(volume.shape[-2], volume.shape[-1]),
             nz=volume.shape[-3],
             ice_cache_dir=ice.cache_dir,
             icemaker=icemaker,
@@ -221,12 +236,7 @@ class Sample:
                 doses = exposure.doses(1)
                 dose = float(doses[0])
                 ice_filter = stages.solvent_exposure_filter(
-                    ice,
-                    Camera(n_frames=exposure.n_frames),
-                    self.voxel_size,
-                    dose,
-                    exposure.weights,
-                    exposure.weights_max_frequency,
+                    ice, exposure, self.voxel_size, dose
                 )
             with torch.no_grad():
                 volume = blend_ice_into_volume(
@@ -242,16 +252,9 @@ class Sample:
         def lowpass(v: torch.Tensor, inplace: bool) -> torch.Tensor:
             if objective_aperture is None:
                 return v
-            area = v.shape[-1] * v.shape[-2]
-            with torch.no_grad():
-                return aperture_lowpass(
-                    v,
-                    self.voxel_size,
-                    objective_aperture,
-                    voltage,
-                    max_slices_per_chunk=max(1, min(64, 2**26 // area)),
-                    out=v if inplace else None,
-                )
+            return _aperture_lowpass(
+                v, self.voxel_size, objective_aperture, voltage, inplace=inplace
+            )
 
         # In place only on a canvas this method allocated, never the caller's.
         volume = lowpass(volume, inplace=has_ice)
@@ -262,11 +265,19 @@ class Sample:
                 # caller's tensor.
                 volume = volume.clone()
                 dry = volume
-            series = _DoseSeries(
-                lowpass(dry, inplace=False) if has_ice else volume,
-                volume,
-                self.voxel_size,
-            )
+            if has_ice:
+                clear = lowpass(dry, inplace=False)
+                added = float(volume.sum(dtype=torch.float64)) - float(
+                    clear.sum(dtype=torch.float64)
+                )
+                series = _DoseSeries(
+                    clear,
+                    volume,
+                    self.voxel_size,
+                    DisplacedSolvent(dry, self.voxel_size, added, profile=ice.profile),
+                )
+            else:
+                series = _DoseSeries(volume, volume, self.voxel_size)
         return replace(
             self,
             volume=volume,
@@ -384,6 +395,10 @@ class Sample:
             How the exit wave is computed, or its fields as keywords
             (``scattering_model``, ``alpha``, ``absorption_model``,
             ``oversample``, ``pad_fft``, ...).
+        **settings
+            `Propagation`'s fields as keywords, from which the group is built
+            when `propagation` is not given; passing both raises
+            ``TypeError``.
 
         Returns
         -------
@@ -392,9 +407,8 @@ class Sample:
 
         Notes
         -----
-        Every image sees the same volume at the same pose, so with a unit
-        potential scale the beam is propagated once and the exit wave
-        repeated per image.
+        Every image sees the same volume at the same pose, so the beam is
+        propagated once and the exit wave repeated per image.
         """
         p = settings_group(Propagation, propagation, settings)
         ids = torch.zeros(1, dtype=torch.long) if ids is None else ids
@@ -415,12 +429,6 @@ class Sample:
                 "exposure. Draw another."
             )
         device = torch.device(device) if device is not None else self.volume.device
-        sample = self.placed(device)
-        if self.series is not None:
-            if exposure is None or dose is None:
-                raise ValueError("a damaged sample needs the exposure it is imaged at")
-            self.series.render(sample.volume, exposure, dose, 0.0, voltage)
-        nxy, nz = self.nxy, self.nz
         # Opposite edges of a profile that varies across the field differ,
         # and the unpadded FFT joins them: a 200-800 A wedge was 16% off
         # within 200 px of its edges without padding, 0.6% with it.
@@ -428,7 +436,25 @@ class Sample:
             self.profile is not None
             and (self.profile.mode != "flat" or self.profile.tilt != 0.0)
         )
-        pad_nxy = nxy + (nxy // 2) * 2 if pad_fft else nxy
+        # A host volume is propagated from the host, a slice at a time, when
+        # nothing has to act on it whole on the device: copying it there first
+        # moves the same bytes once instead of per slice, so it buys no time
+        # (2048 px, 500 A of ice: 19.6 s either way) and holds the whole volume
+        # on the device (31 GiB at 4096 px). A damage series renders into the
+        # volume, and padding would copy it four times over on the host.
+        streams = (
+            self.series is None
+            and not pad_fft
+            and self.volume.device.type == "cpu"
+            and device.type != "cpu"
+        )
+        sample = self if streams else self.placed(device)
+        if self.series is not None:
+            if exposure is None or dose is None:
+                raise ValueError("a damaged sample needs the exposure it is imaged at")
+            self.series.render(sample.volume, exposure, dose, 0.0, voltage)
+        nxy, nz = self.nxy, self.nz
+        pad_nxy = padded_nxy(nxy, pad_fft)
         # Every view of one sample sees the same specimen, so it is propagated
         # once and the wave shared between the images.
         V = pad_volume(sample.volume, nxy, nz, None, pad_fft, xy_pad_mode="reflect")
@@ -441,6 +467,7 @@ class Sample:
             oversample=p.oversample,
             crop=False,
             alpha=p.alpha,
+            ews_curvature_sign=p.ews_curvature_sign,
             progressbars=False,
         ).to(device)
         if sample.absorption is None:
@@ -624,16 +651,17 @@ class Field:
             (``scattering_model``, ``alpha``, ``absorption_model``,
             ``oversample``, ``pad_fft``, ...); the absorption fields decide
             which field is built here, from the dry specimen.
+        **settings
+            `Propagation`'s fields as keywords, from which the group is built
+            when `propagation` is not given; passing both raises
+            ``TypeError``.
 
         Returns
         -------
         Sample
         """
         p = settings_group(Propagation, propagation, settings)
-        if objective_aperture is not None and p.absorption_model != "inelastic_mfp":
-            raise ValueError(
-                "objective_aperture requires absorption_model='inelastic_mfp'"
-            )
+        stages.check_objective_aperture(p, objective_aperture)
         if p.absorption_model == "inelastic_mfp" and p.scattering_model != "multislice":
             raise ValueError(
                 "absorption_model='inelastic_mfp' requires "
@@ -656,15 +684,7 @@ class Field:
             doses = exposure.doses(1)
             dose = float(doses[0])
             if self.damaged:
-                envelope = dose_damage_envelope(
-                    dose,
-                    0.0,
-                    weighted=exposure.weighted,
-                    voltage=voltage,
-                    n_frames=exposure.n_frames,
-                    frame_weights=exposure.weights,
-                    frame_weights_max_frequency=exposure.weights_max_frequency,
-                )
+                envelope = exposure.damage_envelope(dose, 0.0, voltage)
 
                 def damage(V: torch.Tensor) -> torch.Tensor:
                     for item in V:
@@ -672,12 +692,7 @@ class Field:
                     return V
 
             ice_filter = stages.solvent_exposure_filter(
-                self.ice,
-                Camera(n_frames=exposure.n_frames),
-                self.voxel_size,
-                dose,
-                exposure.weights,
-                exposure.weights_max_frequency,
+                self.ice, exposure, self.voxel_size, dose
             )
 
         def assemble() -> Any:
@@ -712,16 +727,9 @@ class Field:
             volume = volume.cpu()
             absorption = None if absorption is None else absorption.cpu()
         if objective_aperture is not None:
-            area = volume.shape[-1] * volume.shape[-2]
-            with torch.no_grad():
-                volume = aperture_lowpass(
-                    volume,
-                    self.voxel_size,
-                    objective_aperture,
-                    voltage,
-                    max_slices_per_chunk=max(1, min(64, 2**26 // area)),
-                    out=volume,
-                )
+            volume = _aperture_lowpass(
+                volume, self.voxel_size, objective_aperture, voltage, inplace=True
+            )
         return Sample(
             volume,
             self.voxel_size,
@@ -787,3 +795,27 @@ def _absorption(
     if has_ice:
         return AbsorptionRates(solvent, solvent), 0.0
     return None, 0.0
+
+
+def _aperture_lowpass(
+    v: torch.Tensor,
+    voxel_size: float,
+    objective_aperture: float,
+    voltage: float,
+    *,
+    inplace: bool,
+) -> torch.Tensor:
+    """
+    :func:`~specter.potential.aperture_lowpass` of a field-sized volume, in
+    chunks of slices bounded to 2^26 voxels.
+    """
+    area = v.shape[-1] * v.shape[-2]
+    with torch.no_grad():
+        return aperture_lowpass(
+            v,
+            voxel_size,
+            objective_aperture,
+            voltage,
+            max_slices_per_chunk=max(1, min(64, 2**26 // area)),
+            out=v if inplace else None,
+        )

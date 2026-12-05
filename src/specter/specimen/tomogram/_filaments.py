@@ -29,7 +29,13 @@ from ..filament._actin import extract_actin_subunit
 from ..filament._placement import subunit_centre_in_filament_frame
 from ..filament._tubulin import extract_mt_dimer
 from ..membrane._placement import align_principal_axis_to_z
-from ._helpers import _insert_rotated_copies
+from ...random_seed import derive_seed
+from ._helpers import (
+    SEED_FILAMENTS,
+    SEED_MICROTUBULES,
+    _insert_rotated_copies,
+    _mask_at_positions,
+)
 
 if TYPE_CHECKING:
     from ...pdb import PDB
@@ -44,6 +50,29 @@ _EXTRACTED_FRAMES: dict[str, Callable[..., str]] = {
 }
 
 
+def _stamped_centres(
+    instances: list[FilamentInstance],
+    centres: dict[str, torch.Tensor],
+    shape_zyx: tuple[int, ...],
+    voxel_size: float,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Where each copy's template centre is stamped, ``(N, 3)`` x, y, z in
+    Å in the canvas's centred frame.
+
+    A copy's corner-relative path point, moved by ``-extent / 2`` into the
+    frame `volume`/`instance_labels` are indexed in, plus its species'
+    template centre (``centres[code]``, `_filament_template`) carried into
+    the world by the copy's rotation; that offset is zero unless the
+    subunit sits off the filament axis.
+    """
+    extent_xyz = torch.tensor(shape_zyx[::-1], dtype=torch.float32) * voxel_size
+    pos = torch.stack([inst.position_xyz for inst in instances]).to(device)
+    R = torch.stack([inst.rotation_matrix for inst in instances]).to(device)
+    C = torch.stack([centres[inst.code] for inst in instances]).to(device)
+    return pos - (extent_xyz / 2).to(device) + (R @ C.unsqueeze(-1)).squeeze(-1)
+
+
 def _filament_runs(
     instances: list[FilamentInstance],
 ) -> Iterator[list[FilamentInstance]]:
@@ -53,17 +82,10 @@ def _filament_runs(
     shared by instance labelling and pick export so the two ground truths
     cannot disagree about what an object is.
 
-    A boundary is a change of ``(code, filament_id)`` between CONSECUTIVE
-    instances, not a change of the key alone. Both placers number
-    filaments with ``range(spec.n_copies)``, restarting per spec, so every
-    spec contributes a filament 0; each emits one filament's monomers
-    consecutively, which is what makes runs the right unit.
-
-    One case this cannot separate: a spec contributing exactly one
-    filament, followed immediately by a same-`code` filament 0 from the
-    next spec. Separating those needs the placers to number filaments
-    globally, which is the real fix if it ever matters -- `filament_id` is
-    internal and never written to picks.
+    A boundary is a change of ``(code, filament_id)`` between consecutive
+    instances. Both placers number filaments across every spec they place
+    and emit one filament's monomers consecutively, so each run is exactly
+    one filament. `filament_id` is internal and never written to picks.
     """
     run: list[FilamentInstance] = []
     previous: tuple[str, int] | None = None
@@ -186,19 +208,11 @@ class _FilamentStageMixin:
         765 separate objects, and a picker evaluated against them is being
         asked to find monomers.
 
-        Grouped on runs of equal ``(code, filament_id)`` rather than on
-        the key alone. Both placers number filaments with
-        ``range(spec.n_copies)``, restarting per spec, so two specs each
-        contribute a filament 0; keying on the pair alone would merge
-        them. Every placer emits one filament's monomers consecutively,
-        so a change of key is a filament boundary.
-
-        That leaves one case this cannot separate: a spec contributing
-        exactly one filament, immediately followed by a filament of the
-        same `code` and id from the next spec. Distinguishing those needs
-        the placers to number filaments globally, which is the real fix if
-        it ever matters -- `filament_id` is internal, used only here and
-        never written to picks.
+        Grouped on runs of equal ``(code, filament_id)`` (see
+        `_filament_runs`): the placers number filaments across specs and
+        emit each one's monomers consecutively, so each run is one
+        filament. `filament_id` is internal, used only here and never
+        written to picks.
         """
         ids: list[int] = []
         current = next_instance_id
@@ -244,10 +258,11 @@ class _FilamentStageMixin:
 
         rng = torch.Generator()
         if self.seed is not None:
-            rng.manual_seed(self.seed)
+            rng.manual_seed(derive_seed(self.seed, SEED_FILAMENTS))
         instances = place_filaments(self.filament_specs, target_shape, voxel_size, rng)
+        templates = self._filament_templates(instances, voxel_size, as_given=False)
         instances = self._drop_instances_in_carbon(
-            instances, carbon_mask, voxel_size, "filament monomer"
+            instances, templates, carbon_mask, voxel_size, "filament monomer"
         )
 
         self.filament_instances = instances
@@ -261,31 +276,35 @@ class _FilamentStageMixin:
             voxel_size,
             instances,
             instance_ids=instance_ids,
+            templates=templates,
         )
 
     def _drop_instances_in_carbon(
         self,
         instances: list[FilamentInstance],
+        templates: dict[str, tuple[torch.Tensor, torch.Tensor]],
         carbon_mask: torch.Tensor | None,
         voxel_size: float,
         what: str,
     ) -> list[FilamentInstance]:
-        """Drop copies whose centre lands inside the carbon film.
+        """Drop copies whose template centre lands inside the carbon film.
 
         Shared by filament and microtubule stamping -- neither placer is
         obstacle-aware, so this is the same "reject after the fact" pass
-        described in `_stamp_filaments`.
+        described in `_stamp_filaments`. The voxel tested is the one the
+        copy's template centre is stamped on (`_stamped_centres`), clamped
+        into the canvas, not its path point: an F-actin subunit sits
+        15.7 A off the axis its path point lies on.
         """
         if carbon_mask is None or not instances:
             return instances
 
-        nz, ny, nx = self.target_shape
-        pos = torch.stack([inst.position_xyz for inst in instances])  # (N,3) x,y,z
-        ix = (pos[:, 0] / voxel_size).long().clamp(0, nx - 1)
-        iy = (pos[:, 1] / voxel_size).long().clamp(0, ny - 1)
-        iz = (pos[:, 2] / voxel_size).long().clamp(0, nz - 1)
-        cm_dev = carbon_mask.device
-        in_carbon = carbon_mask[iz.to(cm_dev), iy.to(cm_dev), ix.to(cm_dev)].cpu()
+        centres = {code: centre for code, (_, centre) in templates.items()}
+        in_carbon = _mask_at_positions(
+            carbon_mask,
+            _stamped_centres(instances, centres, self.target_shape, voxel_size),
+            voxel_size,
+        )
         n_dropped = int(in_carbon.sum())
         if n_dropped:
             warnings.warn(
@@ -317,9 +336,7 @@ class _FilamentStageMixin:
         """
         rng = torch.Generator()
         if self.seed is not None:
-            # Offset from the filament seed so two species with the same
-            # spec don't land on identical paths.
-            rng.manual_seed(self.seed + 1)
+            rng.manual_seed(derive_seed(self.seed, SEED_MICROTUBULES))
         instances, tubes = place_microtubules(
             self.microtubule_specs,
             self.target_shape,
@@ -327,8 +344,9 @@ class _FilamentStageMixin:
             generator=rng,
             pdb_cache_dir=self.pdb_cache_dir,
         )
+        templates = self._filament_templates(instances, voxel_size, as_given=True)
         instances = self._drop_instances_in_carbon(
-            instances, carbon_mask, voxel_size, "microtubule dimer"
+            instances, templates, carbon_mask, voxel_size, "microtubule dimer"
         )
 
         self.microtubule_instances = tubes
@@ -350,6 +368,7 @@ class _FilamentStageMixin:
             instances,
             instance_ids=instance_ids,
             as_given=True,
+            templates=templates,
         )
 
     def _microtubule_lumen_mask(
@@ -370,10 +389,18 @@ class _FilamentStageMixin:
             radius_vox = tube.lattice.radius / voxel_size
             reach = int(math.ceil(radius_vox))
             for point in tube.axis_xyz:
-                cx, cy, cz = (float(v) / voxel_size for v in point)
-                ix0, ix1 = max(0, int(cx) - reach), min(nx, int(cx) + reach + 1)
-                iy0, iy1 = max(0, int(cy) - reach), min(ny, int(cy) + reach + 1)
-                iz0, iz1 = max(0, int(cz) - reach), min(nz, int(cz) + reach + 1)
+                # The corner-relative point as a continuous canvas index:
+                # (p - extent / 2) / voxel_size + n // 2, the frame the dimers
+                # are stamped in (`_stamped_centres`), which sits half a voxel
+                # below p / voxel_size along an odd axis.
+                cx, cy, cz = (
+                    float(v) / voxel_size - (n % 2) / 2
+                    for v, n in zip(point, (nx, ny, nz))
+                )
+                fx, fy, fz = math.floor(cx), math.floor(cy), math.floor(cz)
+                ix0, ix1 = max(0, fx - reach), min(nx, fx + reach + 1)
+                iy0, iy1 = max(0, fy - reach), min(ny, fy + reach + 1)
+                iz0, iz1 = max(0, fz - reach), min(nz, fz + reach + 1)
                 if ix0 >= ix1 or iy0 >= iy1 or iz0 >= iz1:
                     continue
                 zz, yy, xx = torch.meshgrid(
@@ -442,6 +469,15 @@ class _FilamentStageMixin:
         )
         return template, torch.zeros(3)
 
+    def _filament_templates(
+        self, instances: list[FilamentInstance], voxel_size: float, as_given: bool
+    ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+        """`_filament_template` for every species among `instances`."""
+        codes = dict.fromkeys(inst.code for inst in instances)
+        return {
+            code: self._filament_template(code, voxel_size, as_given) for code in codes
+        }
+
     def _render_filament_instances(
         self,
         volume: torch.Tensor,
@@ -451,12 +487,25 @@ class _FilamentStageMixin:
         instances: list[FilamentInstance],
         instance_ids: torch.Tensor | None = None,
         as_given: bool = False,
+        templates: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
         """Render placed monomer/dimer copies: one template per species,
         rotated and inserted once per instance.
 
         Parameters
         ----------
+        volume : torch.Tensor
+            The shared potential canvas the copies are inserted into.
+        instance_labels : torch.Tensor
+            The canvas's instance-label volume; each copy's footprint is
+            written with its id.
+        next_instance_id : int
+            First id to number instances from when `instance_ids` is None;
+            returned advanced past the ids used.
+        voxel_size : float
+            Voxel size, Å.
+        instances : list of FilamentInstance
+            The placed copies to render.
         instance_ids : torch.Tensor, optional
             Per-instance segmentation ids, shape ``(len(instances),)``.
             Default None: number them sequentially from
@@ -474,11 +523,10 @@ class _FilamentStageMixin:
             (`_tubulin.extract_mt_dimer`), where the roll about ``+Z``
             carries the radial orientation that principal-axis alignment
             has no way to know about and would be free to destroy.
+        templates : dict, optional
+            ``code -> (template, centre)`` from `_filament_templates`, for
+            callers that needed the centres first. Default None: built here.
         """
-        extent_xyz = (
-            torch.tensor(self.target_shape[::-1], dtype=torch.float32) * voxel_size
-        )
-
         if instance_ids is None:
             ids = torch.arange(
                 next_instance_id,
@@ -493,24 +541,17 @@ class _FilamentStageMixin:
         for inst, inst_id in zip(instances, ids.tolist()):
             by_code.setdefault(inst.code, []).append((inst, inst_id))
 
-        templates: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
-            code: self._filament_template(code, voxel_size, as_given)
-            for code in by_code
-        }
+        if templates is None:
+            templates = self._filament_templates(instances, voxel_size, as_given)
+        centres = {code: centre for code, (_, centre) in templates.items()}
 
-        offset = (extent_xyz / 2).to(self.device)
         for code, entries in by_code.items():
-            template, centre = templates[code]
+            template = templates[code][0]
 
             insts = [inst for inst, _ in entries]
             R = torch.stack([inst.rotation_matrix for inst in insts]).to(self.device)
-            # A copy's template centre: its path point, plus the template's
-            # own centre carried into the world by the copy's rotation (zero
-            # unless the subunit sits off the filament axis).
-            positions_centered = (
-                torch.stack([inst.position_xyz for inst in insts]).to(self.device)
-                - offset
-                + R @ centre.to(self.device)
+            positions_centered = _stamped_centres(
+                insts, centres, self.target_shape, voxel_size, self.device
             )
             # `rotation_matrix` maps template coordinates to world ones (the
             # template's +Z onto the path tangent, a dimer's +X radially out),

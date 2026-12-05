@@ -8,7 +8,8 @@ import torch
 
 matplotlib.use("Agg")
 
-from specter.plots import (  # noqa: E402
+from specter.fft import fsc_crossing
+from specter.plots import (
     MAP_TO_MODEL_FSC_THRESHOLD,
     fsc_resolution,
     plot_map_to_model_fsc,
@@ -36,9 +37,9 @@ def _band_limited_pair(
 
 
 def test_fsc_resolution_k_max_ignores_crossing_in_tail():
-    """`fourier_shell_correlation` returns shells past Nyquist (the corners of
-    the Fourier cube). A threshold crossing there is aliasing, not signal, and
-    `k_max` exists to keep it out of the reported resolution."""
+    """A curve running past Nyquist (the corners of the Fourier cube) can cross
+    the threshold there, which is aliasing, not signal; `k_max` keeps it out of
+    the reported resolution."""
     # Stays above 0.5 to Nyquist (0.25) and only crosses at k = 0.35, in the
     # corner tail.
     k = torch.tensor([0.0, 0.1, 0.2, 0.3, 0.4, 0.5])
@@ -53,11 +54,10 @@ def test_fsc_resolution_k_max_ignores_crossing_in_tail():
 def test_map_to_model_plot_resolution_matches_resolution_between():
     """`plot_map_to_model_fsc` labels each curve with a resolution, and
     `resolution_between` returns the same number without drawing. They must
-    agree: both are the map-to-model resolution of the same pair, and only one
-    of them capping the curve at Nyquist would report the aliased corner tail."""
-    # This particular pair is chosen because the two paths *disagreed* before
-    # the k_max fix: the plot labelled a genuinely 5.065 Å map as 1.749 Å,
-    # read off a spurious crossing in the corner shells past Nyquist (3.0 Å).
+    agree: both are the map-to-model resolution of the same pair."""
+    # This particular pair is chosen because the two paths once *disagreed*:
+    # the plot labelled a genuinely 5.065 Å map as 1.749 Å, read off a
+    # spurious crossing in the corner shells past Nyquist (3.0 Å).
     n, voxel_size = 48, 1.5
     a, b = _band_limited_pair(n, voxel_size, seed=5)
 
@@ -91,7 +91,7 @@ def test_map_to_model_resolution_never_finer_than_nyquist():
     (label,) = fig.axes[0].get_legend_handles_labels()[1]
     matplotlib.pyplot.close(fig)
 
-    if ">Nyquist" not in label:
+    if ">Nyquist" not in label and "worse than" not in label:
         reported = float(label.split("(")[1].split()[0])
         assert reported >= nyquist_res, (
             f"reported {reported} Å, finer than Nyquist {nyquist_res} Å"
@@ -136,3 +136,21 @@ def test_fsc_resolution_reports_the_first_crossing():
     # first crossing of 0.143 lies between k[4]=0.20 and k[5]=0.25
     expected = 1.0 / (0.20 + (0.143 - 0.2) / (0.10 - 0.2) * 0.05)
     assert fsc_resolution(k, fsc, 0.143) == f"{expected:.3f} Å"
+
+
+def test_a_curve_starting_below_the_threshold_is_read_where_it_falls():
+    """A map-to-model FSC starts at -1 when the map's mean, which the images
+    leave undetermined, has the opposite sign to the model's. The resolution
+    is where the curve falls through the threshold after rising, not an
+    extrapolation between the two low shells already below it."""
+    k = torch.tensor([0.0, 0.1, 0.2, 0.3, 0.4, 0.5])
+    fsc = torch.tensor([-1.0, -0.9, 0.9, 0.7, 0.3, 0.0])
+    assert fsc_resolution(k, fsc, 0.5) == "2.857 Å"
+    assert fsc_crossing(fsc, 0.5) == pytest.approx(3.5)
+
+
+def test_a_curve_that_never_reaches_the_threshold_has_no_resolution():
+    k = torch.tensor([0.0, 0.1, 0.2, 0.3])
+    fsc = torch.tensor([-1.0, 0.2, 0.1, 0.0])
+    assert fsc_crossing(fsc, 0.5) == 0.0
+    assert fsc_resolution(k, fsc, 0.5) == "worse than 10.000 Å"

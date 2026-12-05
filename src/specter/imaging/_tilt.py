@@ -14,6 +14,7 @@ wave, which the lens and camera stages image like any other.
 from __future__ import annotations
 
 import contextlib
+import math
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,19 +25,31 @@ import torch
 
 from specter import logger
 
+from .._defaults import FFT_PAD_MARGIN
 from .. import rotations
 from .. import tilt as tilt_geometry
-from ..aberrations._functions import defocus_midplane_shift
+from ..aberrations import defocus_midplane_shift
 from ..fft import RadialSpectrum
 from ..ice import IceBank, RandomIcemaker, blend_ice_into_volume, resolve_icemaker
-from ..ice._exposure import solvent_exposure_envelope
-from ..potential import aperture_lowpass_isotropic, dose_damage_envelope
+from ..ice import solvent_exposure_envelope
+from ..ice._blend import DisplacedSolvent
+from ..options import Interpolation
+from ..potential import aperture_lowpass_isotropic
 from ..progress import status
 from ..random_seed import derive_seed, seeded_rng
 from ..scattering import IterativeScattering
-from ..settings import Camera, Ice, Optics, Propagation, TiltGeometry
+from ..settings import Deformation, Ice, Optics, Propagation, TiltGeometry
 from . import _stages as stages
 from ._data import Exposure, Poses, settings_group
+from ._deformation import (
+    Deflection,
+    RigidBodies,
+    burst_fraction,
+    deflection_field,
+    displace,
+    material_rotation,
+    specimen_warp,
+)
 from ._waves import ExitWave
 
 __all__ = [
@@ -83,6 +96,7 @@ def fit_volume_to_tilt(
     z_taper_width: int,
     pad_volume: bool,
     log: bool = True,
+    canvas_nxy: int | None = None,
 ) -> tuple[torch.Tensor, TiltCoverage]:
     """
     Size a volume for a tilt range: reflect-pad its XY to the coverage the
@@ -92,6 +106,34 @@ def fit_volume_to_tilt(
     pixels, so `edge_margin` is added before the taper, which is a separate,
     purely cosmetic apron. ``log=False`` repeats the padding silently, for a
     tilt's ice.
+
+    Each axis is sized on its own (`tilt.estimate_required_extent`). The
+    axis across the tilt axis takes the full coverage. The axis along it is
+    sampled no further than the propagation canvas, so it is padded to
+    `canvas_nxy` plus the same margins, and never past the other axis's
+    target. A volume already wide enough along an axis is left alone there,
+    so a volume built wide across the tilt axis is imaged without any
+    reflected material.
+
+    Parameters
+    ----------
+    volume : torch.Tensor
+        ``(..., Z, Y, X)``.
+    desired_nxy : int
+        Size of the tilt images, in pixels.
+    quaternions : torch.Tensor
+        ``(n_tilts, 4)``, roma's convention.
+    edge_margin : int
+        Pixels added on each side of the geometric coverage.
+    taper_width, z_taper_width : int
+        Widths of the XY and Z cosine tapers, in voxels.
+    pad_volume : bool
+        Reflect-pad an axis that is too small.
+    log : bool, optional
+        Log the padding. Default True.
+    canvas_nxy : int, optional
+        Lateral size of the canvas the slices are sampled on. Default
+        `desired_nxy`.
 
     Returns
     -------
@@ -104,12 +146,21 @@ def fit_volume_to_tilt(
         angles=None, quaternions=quaternions
     )
     nz_input = int(volume.shape[-3])
-    available_nxy = int(min(volume.shape[-2], volume.shape[-1]))
-    required_nxy = tilt_geometry.estimate_required_nxy(
-        desired_nxy=desired_nxy, nz=nz_input, max_tilt_angle_deg=max_tilt
+    available = (int(volume.shape[-2]), int(volume.shape[-1]))
+    required = tilt_geometry.estimate_required_extent(
+        desired_nxy, nz_input, roma.unitquat_to_rotmat(quaternions)
     )
-    required_nxy_padded = required_nxy + 2 * int(edge_margin)
-    target_nxy = required_nxy_padded + 2 * taper_width
+    required_nxy = max(required)
+    apron = 2 * int(edge_margin) + 2 * taper_width
+    canvas = desired_nxy if canvas_nxy is None else canvas_nxy
+    target = (
+        min(required_nxy, max(required[0], canvas)) + apron,
+        min(required_nxy, max(required[1], canvas)) + apron,
+    )
+    # The scalar coverage is that of the axes the tilts widen, the narrower
+    # of them when both are; with no tilt, of the narrower axis.
+    tilted = [n for n, r in zip(available, required, strict=True) if r > desired_nxy]
+    available_nxy = min(tilted or available)
     coverage = TiltCoverage(
         max_tilt_angle_deg=float(max_tilt),
         recommended_nxy_for_max_tilt=required_nxy,
@@ -122,26 +173,28 @@ def fit_volume_to_tilt(
         ),
     )
 
-    if available_nxy < target_nxy:
+    if any(n < t for n, t in zip(available, target, strict=True)):
         if pad_volume:
-            volume = tilt_geometry.pad_volume_xy_for_tilt(
-                volume, target_nxy, available_nxy
-            )
+            volume = tilt_geometry.pad_volume_xy_for_tilt(volume, target)
             if log:
                 logger.info(
                     "Volume XY too small for requested tilt coverage"
                     + (" and taper" if taper_width > 0 else "")
-                    + f"; padded (reflect) from {available_nxy} to "
-                    f"{volume.shape[-1]} px in XY (micrograph_size={desired_nxy}, "
-                    f"max tilt {coverage.max_tilt_angle_deg:.2f} deg, required "
-                    f">={required_nxy} + edge_margin {edge_margin})."
+                    + f"; padded (reflect) from {available[0]} x {available[1]} "
+                    f"to {volume.shape[-2]} x {volume.shape[-1]} px in Y x X "
+                    f"(micrograph_size={desired_nxy}, max tilt "
+                    f"{coverage.max_tilt_angle_deg:.2f} deg, required "
+                    f">={required[0]} x {required[1]} + edge_margin {edge_margin}). "
+                    "The padding mirrors the volume's own edges; a tomogram "
+                    "built with max_tilt_angle set is wide enough to need none."
                 )
         elif log:
             logger.info(
                 "Input volume XY may be too small for the requested tilt "
                 f"coverage; proceeding anyway (pad_volume=False): volume "
-                f"{tuple(volume.shape)}, required >={required_nxy}, max "
-                f"allowed tilt ~{coverage.max_allowed_tilt_deg_for_volume:.2f} deg."
+                f"{tuple(volume.shape)}, required >={required[0]} x "
+                f"{required[1]} in Y x X, max allowed tilt "
+                f"~{coverage.max_allowed_tilt_deg_for_volume:.2f} deg."
             )
 
     if taper_width > 0 or z_taper_width > 0:
@@ -206,6 +259,11 @@ class _TiltSolvent:
     range. The canvas is therefore kept as its 3D spectrum and the free
     fraction beside it, so the ice for a dose costs one inverse transform,
     one product and the padding.
+
+    Beside a damaged specimen the series also restores `displaced_mean`, the
+    mean potential of the ice, to the volume the specimen occupies: the
+    damage series holds the specimen less that term, so that the dose
+    envelope reaches the specimen's contrast against its solvent.
     """
 
     def __init__(
@@ -217,7 +275,9 @@ class _TiltSolvent:
         weights: torch.Tensor | None,
         weights_max_frequency: float | None,
         fit: Callable[[torch.Tensor], torch.Tensor],
+        displaced_mean: float = 0.0,
     ) -> None:
+        self.displaced_mean = displaced_mean
         self.spectrum = spectrum
         self.free = free
         self.motion_variance = motion_variance
@@ -251,8 +311,29 @@ class _TiltSolvent:
             self.spectrum.shape, device=self.device, dtype=self.spectrum.dtype
         )
         self.spectrum.filter_into(ice, envelope)
-        ice.mul_(self.free[0])
+        if self.displaced_mean:
+            # free * ice + (1 - free) * mean
+            ice.sub_(self.displaced_mean).mul_(self.free[0]).add_(self.displaced_mean)
+        else:
+            ice.mul_(self.free[0])
         return self.fit(ice[None])
+
+
+# Vacuum slices above and below a volume read through a cubic B-spline: the
+# coefficients decay by 0.27 per voxel past a face, to 3e-5 after eight.
+_SPLINE_MARGIN = 8
+
+
+def _draw_deflection(
+    deformation: Deformation, half_width: float, voxel_size: float, seed: int | None
+) -> Deflection | None:
+    """A series' deflection over a footprint `half_width` A wide each way."""
+    generator = None
+    if seed is not None and deformation.model == "random":
+        generator = torch.Generator().manual_seed(
+            derive_seed(seed, 0, stages.SEED_STAGE_DEFORMATION)
+        )
+    return deflection_field(deformation, half_width, voxel_size, generator)
 
 
 class TiltSeries:
@@ -285,11 +366,30 @@ class TiltSeries:
     icemaker : IceBank or RandomIcemaker, optional
         A prebuilt icemaker for that blend.
     damaged : bool, optional
-        Damage the specimen, not its ice, per tilt: tilt ``i`` sees the dry
-        specimen under the envelope of its own dose after the tilts before
-        it, plus the ice. Default False.
+        Damage the specimen, not its ice, per tilt: tilt ``i`` sees the
+        specimen's contrast against its ice under the envelope of its own
+        dose after the tilts before it. Default False.
     tilt : TiltGeometry, optional
         Tilt axis and the XY/Z cosine tapers.
+    deformation : Deformation, optional
+        The specimen's beam-induced bending. Tilt ``i`` samples the volume
+        bent to the exposure at the middle of its own, its pre-exposure plus
+        half its dose. The bend is centred on the volume's rotation centre,
+        its midplane the volume's middle z slice, and the volume gains its
+        height in vacuum above and below. Default: rigid.
+    rigid_bodies : RigidBodies, optional
+        The parts of the specimen the bend displaces and turns without
+        straining, labelled on `volume`'s grid
+        (:meth:`RigidBodies.from_labels`); everything else follows the
+        film. Default: the whole specimen follows the film.
+    interpolation : {"cubic", "linear"}, optional
+        How a tilt reads the volume between its voxels. ``"cubic"``
+        interpolates with a cubic B-spline, and ``volume`` and ``absorption``
+        then hold the spline's coefficients, with eight slices of vacuum
+        added above and below for them to decay in; ``"linear"`` is
+        trilinear, which takes about 0.6 of the time per tilt and keeps 0.5
+        of the power at a period of 2.5 voxels where the spline keeps 0.9.
+        Default ``"cubic"``.
     edge_margin : int, optional
         Pixels added on each side of the geometric coverage. Default 8.
     pad_volume : bool, optional
@@ -349,9 +449,12 @@ class TiltSeries:
         icemaker: IceBank | RandomIcemaker | None = None,
         damaged: bool = False,
         tilt: TiltGeometry = TiltGeometry(),
+        deformation: Deformation = Deformation(),
+        rigid_bodies: RigidBodies | None = None,
+        interpolation: Interpolation = "cubic",
         edge_margin: int = 8,
         pad_volume: bool = True,
-        fft_pad_margin: int = 32,
+        fft_pad_margin: int = FFT_PAD_MARGIN,
         absorption: torch.Tensor | None = None,
         seed: int | None = None,
         objective_aperture: float | None = None,
@@ -360,13 +463,8 @@ class TiltSeries:
         **settings: Any,
     ) -> None:
         p = settings_group(Propagation, propagation, settings)
+        stages.check_objective_aperture(p, objective_aperture)
         mfp = p.absorption_model == "inelastic_mfp"
-        if objective_aperture is not None and not mfp:
-            raise ValueError(
-                "objective_aperture requires absorption_model='inelastic_mfp': "
-                "under 'alpha' the fitted amplitude contrast already stands in "
-                "for aperture loss"
-            )
         if (mfp or absorption is not None) and (
             p.scattering_model != "multislice" or p.alpha != 0
         ):
@@ -394,6 +492,14 @@ class TiltSeries:
         self.nxy = micrograph_size
         self.propagation = p
         self.damaged = damaged
+        self.interpolation = interpolation
+        self.deformation = deformation
+        if rigid_bodies is not None and rigid_bodies.shape != volume.shape[-3:]:
+            raise ValueError(
+                f"rigid_bodies were labelled on a {rigid_bodies.shape} volume, "
+                f"but the specimen is {tuple(volume.shape[-3:])}"
+            )
+        self.rigid_bodies = rigid_bodies
         n_tilts = len(poses)
         self.doses = exposure.doses(n_tilts)
         self.pre_exposure = (
@@ -405,7 +511,7 @@ class TiltSeries:
         volume_icemaker = resolve_icemaker(
             ice.model,
             voxel_size,
-            nxy=volume.shape[-1],
+            nxy=(volume.shape[-2], volume.shape[-1]),
             nz=volume.shape[-3],
             ice_cache_dir=ice.cache_dir,
             icemaker=icemaker,
@@ -427,6 +533,7 @@ class TiltSeries:
             torch.all(self.doses == self.doses[0])
         )
         captured: list[RadialSpectrum] = []
+        ice_mean: list[float] = []
         ice_filter: Callable[[torch.Tensor], None] | None = None
         if per_tilt_solvent:
 
@@ -434,6 +541,7 @@ class TiltSeries:
                 # Keep the unweighted ice as its spectrum and let the blend
                 # weight a canvas of ones: what it adds is then the free
                 # fraction of every voxel.
+                ice_mean.append(float(canvas.mean(dtype=torch.float64)))
                 captured.append(RadialSpectrum(canvas[0], voxel_size))
                 canvas.fill_(1.0)
 
@@ -441,12 +549,7 @@ class TiltSeries:
         elif self.filters_solvent:
             # Every tilt has the same dose, so one filtered ice serves all.
             ice_filter = stages.solvent_exposure_filter(
-                ice,
-                Camera(n_frames=exposure.n_frames),
-                voxel_size,
-                float(self.doses[0]),
-                exposure.weights,
-                exposure.weights_max_frequency,
+                ice, exposure, voxel_size, float(self.doses[0])
             )
         dry = volume if damaged else None
         blended = volume
@@ -471,14 +574,49 @@ class TiltSeries:
                     ice_filter=ice_filter,
                 )
         free: torch.Tensor | None = None
+        displaced_mean = 0.0
         if per_tilt_solvent:
             # The specimen is padded without its ice, which each tilt adds.
             free = blended.sub_(volume)
             del blended
+            if damaged:
+                # The dose envelope acts on the specimen's contrast: the
+                # damage series holds the specimen less the mean potential
+                # of the ice it displaces, which each tilt's ice restores.
+                displaced_mean = ice_mean[0]
+                with torch.no_grad():
+                    dry = (1.0 - free).mul_(-displaced_mean).add_(volume)
         else:
+            if damaged and has_ice:
+                # As above, with the displaced ice left in the fixed solvent.
+                with torch.no_grad():
+                    added = float(blended.sum(dtype=torch.float64)) - float(
+                        volume.sum(dtype=torch.float64)
+                    )
+                    dry = DisplacedSolvent(volume, voxel_size, added).add_(
+                        volume.clone(), -1.0
+                    )
             volume = blended
 
+        # The bend is tabulated over the footprint the tilts sample, known
+        # once the volume is fitted to them, and lifts the specimen by up to
+        # its height, so the volume gains that much vacuum above and below,
+        # or the material lifted past a face would be lost. Symmetric, so
+        # the midplane and the rotation centre stay where they were; the
+        # defocus shift is measured from the midplane to whichever face the
+        # volume has, so vacuum leaves every image unchanged.
+        self._half_depth = volume.shape[-3] * voxel_size / 2.0
+        self.deflection: Deflection | None = None
+        # A spline's coefficients ring past a face the specimen reaches, as
+        # its ice does in z, and what falls outside the volume is lost, which
+        # would add 0.2 voxels of material per face. The same vacuum holds it.
+        lift = _SPLINE_MARGIN if interpolation == "cubic" else 0
+        drawn = False
+
+        canvas_nxy = micrograph_size + (2 * fft_pad_margin if p.pads(True) else 0)
+
         def fit(v: torch.Tensor, log: bool = log) -> torch.Tensor:
+            nonlocal lift, drawn
             fitted, coverage = fit_volume_to_tilt(
                 v,
                 micrograph_size,
@@ -488,8 +626,22 @@ class TiltSeries:
                 tilt.z_taper_width,
                 pad_volume,
                 log=log,
+                canvas_nxy=canvas_nxy,
             )
             self.coverage = coverage
+            if not drawn:
+                drawn = True
+                self.deflection = _draw_deflection(
+                    deformation,
+                    max(fitted.shape[-2:]) * voxel_size / 2.0,
+                    voxel_size,
+                    seed,
+                )
+                if self.deflection is not None:
+                    self.deflection.check_depth(self._half_depth)
+                    lift += math.ceil(self.deflection.max_height / voxel_size) + 1
+            if lift:
+                fitted = torch.nn.functional.pad(fitted, (0, 0, 0, 0, lift, lift))
             return fitted
 
         def lowpass(v: torch.Tensor) -> torch.Tensor:
@@ -519,12 +671,14 @@ class TiltSeries:
                 exposure.weights,
                 exposure.weights_max_frequency,
                 lambda v: lowpass(fit(v, log=False)),
+                displaced_mean,
             )
             del free, captured
 
-        # The damage series: the dry specimen kept as its spectrum, damaged
-        # per tilt with one inverse transform, plus the ice it was blended
-        # with, which was weighted by the undamaged specimen's occupancy.
+        # The damage series: the specimen's contrast kept as its spectrum,
+        # damaged per tilt with one inverse transform, plus the remainder of
+        # the volume, which is the ice weighted by the undamaged specimen's
+        # occupancy and the mean ice potential over the specimen.
         self._spectrum: RadialSpectrum | None = None
         self._solvent: torch.Tensor | None = None
         self._rendered: tuple[float, float] | None = None
@@ -537,8 +691,18 @@ class TiltSeries:
                 if has_ice and not per_tilt_solvent:
                     self._solvent = volume - dry
             del dry
+        # A volume read through a cubic B-spline is kept as the spline's
+        # coefficients: solved here when it is rendered once, and after each
+        # render otherwise. Solved in place: the spline's vacuum margin has
+        # already made both tensors this series' own.
+        self._cubic = interpolation == "cubic"
         self.volume = volume
         self.absorption = absorption
+        if self._cubic:
+            if absorption is not None:
+                rotations.cubic_bspline_coefficients_(absorption)
+            if self._spectrum is None and self._solvent_series is None:
+                rotations.cubic_bspline_coefficients_(self.volume)
         # With a per-tilt solvent and no damage, the padded dry specimen is
         # kept beside the volume to add each tilt's ice to.
         self._solvent_dose: float | None = None
@@ -557,6 +721,7 @@ class TiltSeries:
             oversample=p.oversample,
             crop=False,
             alpha=p.alpha,
+            ews_curvature_sign=p.ews_curvature_sign,
             progressbars=False,
             roi_padding_mode="zeros",
             pad_fft=p.pads(True),
@@ -565,6 +730,7 @@ class TiltSeries:
             # is cropped to the field at the detector.
             keep_pad=True,
         )
+        self.scattering.interpolation = interpolation
         self._warned_on_host = False
 
     def __len__(self) -> int:
@@ -586,6 +752,8 @@ class TiltSeries:
                 self._rendered = None
             else:
                 torch.add(self._tilt_dry, solvent, out=self.volume)
+                if self._cubic:
+                    rotations.cubic_bspline_coefficients_(self.volume)
             del solvent
         self._solvent_dose = dose
 
@@ -595,15 +763,7 @@ class TiltSeries:
         if self._rendered == key:
             return
         spectrum = cast(RadialSpectrum, self._spectrum)
-        envelope = dose_damage_envelope(
-            dose,
-            pre_exposure,
-            weighted=self.exposure.weighted,
-            voltage=self.voltage,
-            n_frames=self.exposure.n_frames,
-            frame_weights=self.exposure.weights,
-            frame_weights_max_frequency=self.exposure.weights_max_frequency,
-        )
+        envelope = self.exposure.damage_envelope(dose, pre_exposure, self.voltage)
         with torch.no_grad():
             try:
                 spectrum.filter_into(self.volume[0], envelope)
@@ -612,6 +772,8 @@ class TiltSeries:
                 spectrum.filter_into(self.volume[0], envelope)
             if self._solvent is not None:
                 self.volume.add_(self._solvent)
+            if self._cubic:
+                rotations.cubic_bspline_coefficients_(self.volume)
         self._rendered = key
 
     # ------------------------------------------------------------------ #
@@ -679,6 +841,77 @@ class TiltSeries:
             self._warned_on_host = True
 
     # ------------------------------------------------------------------ #
+    # Deformation                                                          #
+    # ------------------------------------------------------------------ #
+
+    def bend_fraction(self, i: int) -> float:
+        """
+        The fraction of the specimen's full bend tilt `i` sees: the burst
+        reached at the middle of its exposure, its pre-exposure plus half
+        its dose. Zero for a rigid specimen.
+        """
+        if self.deflection is None:
+            return 0.0
+        dose = float(self.pre_exposure[i]) + float(self.doses[i]) / 2.0
+        return burst_fraction(dose, self.deformation.burst_dose)
+
+    def displaced(self, points: torch.Tensor, i: int) -> torch.Tensor:
+        """
+        Where the bend has carried specimen points by tilt `i`.
+
+        Parameters
+        ----------
+        points : torch.Tensor
+            ``(..., 3)`` positions in the undeformed specimen, ``(x, y, z)``
+            in Angstrom from voxel ``(nz // 2, ny // 2, nx // 2)`` of the
+            volume the series was built from, the rotation centre; the bend's
+            midplane is that voxel's z slice.
+        i : int
+            The tilt.
+
+        Returns
+        -------
+        torch.Tensor
+            The positions in the deformed specimen tilt `i` imaged, in the
+            same frame; `points` unchanged for a rigid specimen.
+        """
+        if self.deflection is None:
+            return points
+        return displace(
+            self.deflection,
+            self.bend_fraction(i),
+            points,
+            self._half_depth,
+            self.rigid_bodies,
+        )
+
+    def rotation(self, points: torch.Tensor, i: int) -> torch.Tensor:
+        """
+        How the bend has turned the material at specimen points by tilt `i`.
+
+        Parameters
+        ----------
+        points : torch.Tensor
+            ``(..., 3)`` positions in the undeformed specimen, in the frame of
+            `displaced`.
+        i : int
+            The tilt.
+
+        Returns
+        -------
+        torch.Tensor
+            ``(..., 3, 3)`` rotations, applied to a vector on the left: a
+            particle's template-to-specimen rotation ``R`` becomes
+            ``rotation @ R``. The identity for a rigid specimen.
+        """
+        if self.deflection is None:
+            eye = torch.eye(3, dtype=points.dtype, device=points.device)
+            return eye.expand(*points.shape[:-1], 3, 3)
+        return material_rotation(
+            self.deflection, self.bend_fraction(i), points, self.rigid_bodies
+        )
+
+    # ------------------------------------------------------------------ #
     # Scattering                                                           #
     # ------------------------------------------------------------------ #
 
@@ -724,6 +957,13 @@ class TiltSeries:
             self.poses.shifts[i].unsqueeze(0).to(device),
             self.volume.shape[-1],
             self.voxel_size,
+        )
+        self.scattering.warp = specimen_warp(
+            self.deflection,
+            self.bend_fraction(i),
+            self.voxel_size,
+            self._half_depth,
+            self.rigid_bodies,
         )
         if self.absorption is None:
             wave = self.scattering(volume, theta, slice_batchsize=slice_batchsize)

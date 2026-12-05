@@ -17,19 +17,21 @@ from ..arrays import (
 )
 from ..cpu_threads import limited_cpu_threads
 from ..progress import track
-from ._energy import MLBOP
-from ..potential import (
-    potential_from_deltas,
-)
+from ._energy import LDA_ENERGY_PER_ATOM_EV, MLBOP
+from ._helpers import GridSize, grid_yx
+from ._kernels import ice_potential_from_deltas
 
 if TYPE_CHECKING:
     pass
 
 
 #: Molecules splatted per call when a canvas is built a slab at a time (here
-#: and in `_blend_ice_slabwise`); bounds the splat's transient index set to
-#: ~130 MB.
-_SLAB_SPLAT_ATOMS = 2**22
+#: and in `_blend_ice_slabwise`). Bounds the splat's transient index set and
+#: the sort behind its deterministic accumulation: 0.75 GB at 2**20, where
+#: 2**22 held 3 GB beside a 1.7 GB canvas (a 1250 A column at 512 px). The
+#: canvas is the same bit for bit at either size (``index_put_`` accumulates
+#: in index order across calls as within one), and no slower.
+_SLAB_SPLAT_ATOMS = 2**20
 
 
 class _IceTiling:
@@ -132,17 +134,27 @@ class _IceTiling:
 
         Parameters
         ----------
-        to_host : bool, optional
-            Move each tile's atoms to the host as they are drawn, so the
-            device never holds the whole assembled set (3 GB at a
-            4096-pixel micrograph, plus as much again for the final
-            concatenation). Default False.
+        tile_grid_shape : tuple of int
+            Number of tiles ``(nx, ny, nz)`` along each axis.
+        tile_extent : float
+            Edge length of each cubic tile, in Å.
+        seam_margin : float
+            Distance (Å) from a tile's own face within which its atoms are
+            flagged mobile (see ``mobile_mask`` below).
+        generator : torch.Generator, optional
+            Source of every tile's random rotation and translation, passed to
+            ``_extract_crop``. Default is the global RNG.
         halo_margin : float, optional
             Extra distance (Å) beyond ``seam_margin``, used to additionally
             flag frozen atoms close enough to a face that a mobile atom
             (from this tile or a neighbor sharing that face) could still be
             within interaction range of them -- see ``halo_mask`` below.
             Default 0.0 (``halo_mask`` then equals ``mobile_mask``).
+        to_host : bool, optional
+            Move each tile's atoms to the host as they are drawn, so the
+            device never holds the whole assembled set (3 GB at a
+            4096-pixel micrograph, plus as much again for the final
+            concatenation). Default False.
 
         Returns
         -------
@@ -251,7 +263,11 @@ class _IceTiling:
         )
 
     def _tile_grid(
-        self, n: int, dx: float, nz: int | None, tile_extent: float | None
+        self,
+        n: GridSize,
+        dx: float,
+        nz: int | None,
+        tile_extent: float | None,
     ) -> tuple[float, tuple[int, int, int], tuple[float, float, float]]:
         """
         Set the requested box on ``self`` and size the tile grid covering it.
@@ -271,9 +287,10 @@ class _IceTiling:
         box : tuple of float
             The requested box in Å, ``(x, y, z)``.
         """
-        nz = nz if nz is not None else n
-        self.n, self.dx, self.nz = n, dx, nz
-        box = (n * dx, n * dx, nz * dx)
+        ny, nx = grid_yx(n)
+        nz = nz if nz is not None else nx
+        self.n, self.dx, self.nz = nx, dx, nz
+        box = (nx * dx, ny * dx, nz * dx)
         self.box_x, self.box_y, self.box_z = box
         if tile_extent is None:
             tile_extent = min(c["box_L"] for c in self._configs)
@@ -286,14 +303,14 @@ class _IceTiling:
 
     def big_ice_positions(
         self,
-        n: int,
+        n: GridSize,
         dx: float,
         nz: int | None = None,
         tile_extent: float | None = None,
         seam_margin: float = 6.0,
         relax_steps: int = 0,
         relax_lr: float = 0.01,
-        mlbop_target: float | None = -0.413,
+        mlbop_target: float | None = LDA_ENERGY_PER_ATOM_EV,
         device: torch.device | str | None = None,
         generator: torch.Generator | None = None,
         to_host: bool = False,
@@ -310,10 +327,8 @@ class _IceTiling:
 
         Parameters
         ----------
-        n, dx, nz, tile_extent, seam_margin, relax_steps, relax_lr,
-        mlbop_target, device, generator
+        n, dx, nz, tile_extent, seam_margin, relax_steps, relax_lr, mlbop_target, device, generator
             As for :meth:`generate_big_ice_deltas`.
-
         to_host : bool, optional
             Collect the tiles on the host as they are drawn and return the
             result there, so the device never holds the whole set; see
@@ -367,7 +382,7 @@ class _IceTiling:
 
     def generate_big_ice_deltas(
         self,
-        n: int,
+        n: GridSize,
         dx: float,
         nz: int | None = None,
         batchsize: int = 1,
@@ -375,7 +390,7 @@ class _IceTiling:
         seam_margin: float = 6.0,
         relax_steps: int = 0,
         relax_lr: float = 0.01,
-        mlbop_target: float | None = -0.413,
+        mlbop_target: float | None = LDA_ENERGY_PER_ATOM_EV,
         device: torch.device | str | None = None,
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
@@ -391,12 +406,13 @@ class _IceTiling:
 
         Parameters
         ----------
-        n : int
-            Number of voxels along x and y.
+        n : int or sequence of int
+            Number of voxels along x and y, or ``(ny, nx)`` for a canvas
+            that is not square.
         dx : float
             Voxel size in Å.
         nz : int, optional
-            Number of voxels along z. Defaults to ``n``.
+            Number of voxels along z. Defaults to the number along x.
         batchsize : int, optional
             Number of independent volumes. Each draws a fresh tiling and
             relaxation. Default is 1.
@@ -433,19 +449,20 @@ class _IceTiling:
         Returns
         -------
         icedeltas : torch.Tensor
-            Soft-voxelized ice position volumes, shape (batchsize, nz, n, n).
+            Soft-voxelized ice position volumes, shape (batchsize, nz, ny, nx).
         """
         if device is None:
             device = self.device
         tile_extent, _grid, _box = self._tile_grid(n, dx, nz, tile_extent)
-        nz = nz if nz is not None else n
+        ny, nx = grid_yx(n)
+        nz = nz if nz is not None else nx
 
         # The whole batch is allocated up front and splatted into item by
         # item: a per-item list stacked at the end would hold the batch twice
         # at the moment of the stack. The molecules of one item are drawn in
         # full first (a tenth of the canvas's bytes) and splatted in chunks,
         # the same two steps the host-volume blend takes.
-        batch_vox = torch.zeros(batchsize, nz, n, n, device=device)
+        batch_vox = torch.zeros(batchsize, nz, ny, nx, device=device)
         for b in track(
             range(batchsize),
             description="Generating tiled ice volumes",
@@ -480,7 +497,7 @@ class _IceTiling:
 
     def generate_big_ice(
         self,
-        n: int,
+        n: GridSize,
         dx: float,
         nz: int | None = None,
         batchsize: int = 1,
@@ -488,7 +505,7 @@ class _IceTiling:
         seam_margin: float = 6.0,
         relax_steps: int = 0,
         relax_lr: float = 0.01,
-        mlbop_target: float | None = -0.413,
+        mlbop_target: float | None = LDA_ENERGY_PER_ATOM_EV,
         device: torch.device | str | None = None,
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
@@ -502,7 +519,7 @@ class _IceTiling:
         Returns
         -------
         icecubes : torch.Tensor
-            Convolved ice potential volumes, shape (batchsize, nz, n, n).
+            Convolved ice potential volumes, shape (batchsize, nz, ny, nx).
 
         Notes
         -----
@@ -541,11 +558,9 @@ class _IceTiling:
         # `out=deltas`: the deltas are consumed here and nothing reads them
         # afterwards, so the potential overwrites them instead of taking a
         # second canvas.
-        # `boundary="periodic"`: the canvas is a piece of bulk ice, not a
-        # molecule in a box, so a face molecule's kernel wraps rather than
-        # being cut off -- see potential_from_deltas for what the cut cost.
-        potential = potential_from_deltas(
-            deltas, kernel.to(device), backend="auto", out=deltas, boundary="periodic"
-        )
+        # Periodic: the canvas is a piece of bulk ice, not a molecule in a
+        # box, so a face molecule's kernel wraps rather than being cut off
+        # (see ice_potential_from_deltas).
+        potential = ice_potential_from_deltas(deltas, kernel.to(device), out=deltas)
         del deltas
         return potential

@@ -5,13 +5,16 @@ a CryoSPARC particle set to a trained `Reconstructor`.
 
 from __future__ import annotations
 
+import mrcfile
+
+from .._defaults import LR_DECAY, SCHEDULER
+from ..io import read_mrc
 from ..progress import console
 
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
-import mrcfile
 import torch
 import torch.utils.data
 
@@ -36,7 +39,7 @@ class Ghostbuster(_GhostbusterBase):
 
     Loads particle data from CryoSPARC output files, preprocesses images
     (data sign, dose/scale normalisation), and drives a :class:`Reconstructor`
-    via a Lightning ``Trainer``.
+    with ``specter.ghostbuster._training.fit``.
 
     All parameters — data paths, physics settings, and training hyperparameters
     — are passed at construction so that :meth:`~specter.jobs.Job.create` can
@@ -82,7 +85,8 @@ class Ghostbuster(_GhostbusterBase):
         function, damping high-resolution signal. None or 0.0 means no
         envelope. Default None.
     scheduler : {"LambdaLR", "OneCycleLR", "CosineAnnealingWarmRestarts", "MultiplicativeLR"}
-        LR scheduler for the volume optimiser.
+        LR scheduler for the volume optimiser. ``"MultiplicativeLR"`` builds
+        an ``ExponentialLR`` with ``gamma=0.9999`` per step.
     lr_decay : float, optional
         Decay rate for the ``"LambdaLR"`` schedule: multiplier =
         ``1 / (1 + lr_decay * sqrt(global_step))``. Unused by other
@@ -90,7 +94,14 @@ class Ghostbuster(_GhostbusterBase):
     epochs : int
         Number of training epochs.
     batchsize : int
-        Dataloader batch size.
+        Particles per optimisation step, over every device: :meth:`run` on
+        several GPUs splits each batch between them and takes the step one
+        GPU would take.
+    micro_batchsize : int or "auto", optional
+        Particles per forward and backward pass within one optimiser step,
+        to fit a batch in less device memory with the same update; see
+        :class:`Reconstructor`. Default ``"auto"``; None runs each batch in
+        one pass.
     init_volume : torch.Tensor, str, Path, or None, optional
         Starting volume, in the reconstruction's units (volts), instead of
         zeros: a ``(N, N, N)`` tensor or a path to a .mrc file. A volume an
@@ -104,7 +115,9 @@ class Ghostbuster(_GhostbusterBase):
         independently. Default None (unfiltered).
     propagation : Propagation, optional
         How the forward model computes the exit wave. Default
-        ``Propagation(scattering_model="rytov")``. Its ``alpha`` is replaced
+        ``Propagation(scattering_model="rytov")``; an unset ``rotate_mode``
+        is paired with the scattering model, as in `Reconstructor`
+        (``"surface"`` for Rytov). Its ``alpha`` is replaced
         by the amplitude contrast recorded in the ``.cs`` file, since that is
         data rather than a modelling choice, or by `alpha` when given.
     optics : Optics, optional
@@ -127,7 +140,7 @@ class Ghostbuster(_GhostbusterBase):
         path to a .mrc file to load. Only plotted alongside fsc_ref when
         both are provided. Default is None.
     precision : str
-        Lightning ``Trainer`` precision (e.g. ``"16-mixed"``, ``"32"``).
+        Training precision: ``"16-mixed"``, ``"bf16-mixed"`` or ``"32"``.
         Falls back to ``"32"`` automatically on CPU.
     num_workers : int
         Dataloader worker processes.
@@ -177,10 +190,11 @@ class Ghostbuster(_GhostbusterBase):
         lr_D: float | None = None,
         defocus_offset: float = 0.0,
         bfactor: float | None = None,
-        scheduler: Scheduler = "LambdaLR",
-        lr_decay: float = 0.1,
+        scheduler: Scheduler = SCHEDULER,
+        lr_decay: float = LR_DECAY,
         epochs: int = 5,
         batchsize: int = 3,
+        micro_batchsize: int | Literal["auto"] | None = "auto",
         init_volume: torch.Tensor | str | Path | None = None,
         init_lowpass: float | None = None,
         propagation: Propagation = Propagation(scattering_model="rytov"),
@@ -272,6 +286,7 @@ class Ghostbuster(_GhostbusterBase):
         self.lr_decay = lr_decay
         self.epochs = epochs
         self.batchsize = batchsize
+        self.micro_batchsize = micro_batchsize
         if init_lowpass is not None and init_lowpass <= 0:
             raise ValueError(f"init_lowpass={init_lowpass} must be positive (Angstrom)")
         self.init_volume = init_volume
@@ -455,8 +470,7 @@ class Ghostbuster(_GhostbusterBase):
         if isinstance(self.init_volume, torch.Tensor):
             volume = self.init_volume.detach().to("cpu", torch.float32).clone()
         else:
-            with mrcfile.open(str(self.init_volume), permissive=True) as mrc:
-                volume = torch.as_tensor(mrc.data.astype("float32"))
+            volume, _ = read_mrc(self.init_volume)
         if volume.ndim != 3 or len(set(volume.shape)) != 1:
             raise ValueError(
                 f"init_volume must be a cube, got shape {tuple(volume.shape)}"
@@ -528,6 +542,7 @@ class Ghostbuster(_GhostbusterBase):
             symmetry=self.symmetry,
             symmetry_batchsize=self.symmetry_batchsize,
             symmetry_mode=self.symmetry_mode,
+            micro_batchsize=self.micro_batchsize,
             fsc_ref=self.fsc_ref,
             fsc_mask=self.fsc_mask,
             cryosparc_ref=self.cryosparc_ref,
@@ -548,20 +563,27 @@ class Ghostbuster(_GhostbusterBase):
         ----------
         device : int or sequence of int or {"cpu"}
             GPU index, or a sequence of GPU indices (e.g. ``[0, 1]``) to train
-            across multiple GPUs via Lightning DDP (``strategy="ddp"``).
-            Gradients (for the volume, and for rotations/translations/defocus
-            when pose refinement is enabled) are synchronised every step via
-            DDP's all-reduce, so the returned model is identical whichever
-            rank produced it. Pass ``"cpu"`` to force CPU
-            training; any other value uses the GPU when CUDA is
+            data-parallel, one process per GPU. Each batch of ``batchsize``
+            particles is split between the GPUs, in the order one GPU would
+            draw it, and the gradients (for the volume, and for
+            rotations/translations/defocus when pose refinement is enabled)
+            are summed with each GPU's loss weighted by its share, so the
+            GPUs take one GPU's steps, to float rounding; every rank holds
+            the same model and this process returns rank 0's. Pass ``"cpu"``
+            to force CPU training; any other value uses the GPU when CUDA is
             available and falls back to the CPU when it is not.
         callbacks : list, optional
-            Additional Lightning callbacks passed to the ``Trainer``.
+            Objects with any of the training hooks (``on_train_batch_start``,
+            ``on_train_batch_end``, ``on_train_epoch_end``, ``on_train_end``,
+            ...), each called with the model first; see
+            :class:`~specter.plots.VolumeMonitorCallback`.
 
         Returns
         -------
         Reconstructor
-            The trained model. Access the volume via ``model.V.detach()``.
+            The trained model. Access the volume via ``model.V.detach()``, times
+            ``model.support`` under ``rotate_mode="exact"`` or ``"surface"``, as the
+            written maps are.
         """
         console.print(
             f"Starting reconstruction: {len(self._images)} particles  |  "
@@ -596,10 +618,10 @@ class Ghostbuster(_GhostbusterBase):
             Default 8.
         device : int or sequence of int or {"cpu"}
             GPU index, or a sequence of GPU indices (e.g. ``[0, 1]``) to run
-            across multiple GPUs via Lightning DDP, or ``"cpu"`` to force
-            CPU training.
+            data-parallel across several GPUs, or ``"cpu"`` to force CPU
+            training.
         callbacks : list, optional
-            Additional Lightning callbacks passed to the ``Trainer``.
+            Training hooks, as for :meth:`run`.
 
         Returns
         -------

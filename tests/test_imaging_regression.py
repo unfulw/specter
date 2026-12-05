@@ -217,7 +217,7 @@ def _prepared_volume(small_volume_4d):
 
 
 def _tilted_volume(small_volume_4d):
-    series, _ = _tilt_series([0.0], ice=Ice(model="random"))
+    series, _ = _tilt_series([0.0], ice=Ice(model="random"), interpolation="linear")
     return series.volume, _tilt_volume()
 
 
@@ -879,7 +879,8 @@ def test_a_clean_volume_streams_when_it_does_not_fit(small_volume, monkeypatch):
     The clean volume is a whole second canvas, and its upload used to be an
     unconditional ``.to(device)`` beside the main volume's guarded one, so a
     run that had just fallen back to streaming the specimen then OOM'd on
-    its ice-free twin. It goes through the same fallback.
+    its ice-free twin. A host volume is now streamed from the host without
+    an upload at all, so an upload that would fail is never attempted.
     """
     torch.manual_seed(0)
     sample = _clean_sample(small_volume)
@@ -894,8 +895,8 @@ def test_a_clean_volume_streams_when_it_does_not_fit(small_volume, monkeypatch):
         return original_to(tensor_self, *args, **kw)
 
     monkeypatch.setattr(torch.Tensor, "to", fake_to)
-    with pytest.warns(UserWarning, match="do not fit"):
-        got = sample.clean().scatter(voltage=VOLTAGE, device="cuda")
+    assert clean.device.type == "cpu"
+    got = sample.clean().scatter(voltage=VOLTAGE, device="cuda")
     assert torch.equal(got.pixels().cpu(), want)
 
 
@@ -903,8 +904,8 @@ def test_a_micrograph_batch_propagates_once(small_volume, ctf_params, monkeypatc
     """
     Every image of a micrograph batch sees one specimen at one pose, so the
     batch's exit waves are identical: the volume is propagated once, and each
-    image still gets its own CTF and noise -- bit-identical to propagating B
-    copies.
+    image still gets its own CTF and noise -- the same as propagating B
+    copies, to the rounding of a batched real transform.
     """
     B = 3
     torch.manual_seed(0)
@@ -932,7 +933,7 @@ def test_a_micrograph_batch_propagates_once(small_volume, ctf_params, monkeypatc
     )
     with torch.no_grad():
         copies = propagator(sample.volume.expand(B, -1, -1, -1), pose=0)
-    assert torch.equal(waves.array, copies)
+    torch.testing.assert_close(waves.array, copies, rtol=0, atol=1e-5)
 
     params = {k: v.expand(B).clone() for k, v in ctf_params.items()}
     params["dfu"] = params["dfu"] + 100.0 * torch.arange(B)

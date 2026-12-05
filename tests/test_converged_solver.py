@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 
 import numpy as np
 import pytest
@@ -12,10 +11,13 @@ import torch
 from specter import nufft
 from specter.arrays import ball3d
 from specter.ghostbuster import Reconstructor
-from specter.ghostbuster._converge import (
+from specter.ghostbuster._converge import _CPU_BATCHSIZE, ConvergedSolver
+from specter.ghostbuster import _memory
+from specter.ghostbuster._memory import SAFETY, _PeakMemory, fit_batchsize
+from specter.ghostbuster._resolution import (
     FSC_CLIP,
-    ConvergedSolver,
     auto_mask,
+    exact_rotation_support,
     frequency_shells,
     mask_check,
     masked_fsc,
@@ -41,11 +43,12 @@ def _problem(
     n_particles: int = 24,
     noise: float = 1.0,
     symmetry: str | None = None,
-    absorption: torch.Tensor | None = None,
+    n: int = N,
+    rotate_mode: str | None = None,
 ) -> tuple[Reconstructor, torch.Tensor, torch.Tensor]:
     """A Reconstructor, its noisy images of a known map, and that map."""
     torch.manual_seed(0)
-    truth = 3.0 * _blob(N, 1.5, 0.5) + 1.5 * _blob(N, 1.0, -1.5)
+    truth = 3.0 * _blob(n, 1.5, 0.5) + 1.5 * _blob(n, 1.0, -1.5)
     ctf = {
         "dfu": 8000.0 + 2000.0 * torch.rand(n_particles),
         "dfv": 8000.0 + 2000.0 * torch.rand(n_particles),
@@ -54,7 +57,7 @@ def _problem(
         "phaseshift": torch.zeros(n_particles),
     }
     model = Reconstructor(
-        V=torch.zeros(N, N, N),
+        V=torch.zeros(n, n, n),
         voxel_size=VOXEL,
         quaternions=roma.random_unitquat(n_particles),
         translations=torch.zeros(n_particles, 2),
@@ -62,21 +65,16 @@ def _problem(
         voltage=300.0,
         dose_per_angstrom=50.0,
         scale=0.8 + 0.4 * torch.rand(n_particles),
-        propagation=(
-            Propagation(scattering_model=scattering_model)
-            if absorption is None
-            else Propagation(
-                scattering_model=scattering_model, rotate_mode="surface", alpha=0.0
-            )
+        propagation=Propagation(
+            scattering_model=scattering_model, rotate_mode=rotate_mode
         ),
-        kmask=ball3d(N, N),
+        kmask=ball3d(n, n),
         lr=0.1,
         symmetry=symmetry,
     )
-    solver = ConvergedSolver(model, torch.zeros(n_particles, N, N), np.ones(N // 2 + 1))
+    solver = ConvergedSolver(model, torch.zeros(n_particles, n, n), np.ones(n // 2 + 1))
     with torch.no_grad():
-        potential = truth if absorption is None else torch.complex(truth, absorption)
-        clean = solver._predict(torch.arange(n_particles), potential)
+        clean = solver._predict(torch.arange(n_particles), truth)
     images = clean + noise * clean.std() * torch.randn_like(clean)
     return model, images, truth
 
@@ -198,9 +196,10 @@ def test_linear_solve_reaches_the_dense_minimum(symmetry: str | None) -> None:
     With C4 on an even box the exact point-group average is not idempotent
     (a quarter turn does not map the grid onto itself), as it is not for a
     box-filling capsid, so the problem is the one the solver poses: minimise
-    over U with the map S(U).
+    over U with the map S(U). Trilinear rotation, so the map is not windowed
+    (the windowed solve is checked below) and the dense reference needs none.
     """
-    model, images, truth = _problem("ctf", symmetry=symmetry)
+    model, images, truth = _problem("ctf", symmetry=symmetry, rotate_mode="real")
     solver = ConvergedSolver(
         model, images, np.linspace(4.0, 0.05, N // 2 + 1), line_search_fraction=1.0
     )
@@ -262,71 +261,58 @@ def test_rytov_solve_lowers_the_objective(symmetry: str | None) -> None:
     assert result.unfiltered.shape == (N, N, N)
 
 
-def test_absorption_map_is_recovered() -> None:
-    """Images of a complex potential V + iW: the joint solve lowers the
-    objective every iteration and finds a W that correlates with the
-    absorption the images were made with."""
-    absorption = 0.8 * _blob(N, 1.5)
-    model, images, truth = _problem("rytov", absorption=absorption, noise=0.05)
-    solver = ConvergedSolver(
-        model,
-        images,
-        np.linspace(4.0, 0.05, N // 2 + 1),
-        line_search_fraction=1.0,
-        absorption_resolution=2 * VOXEL,
+def test_curvature_probes_stay_inside_the_support() -> None:
+    """A forward model that windows the map before projecting it cannot see a
+    probe's energy outside the window, so whole-box probes read its curvature
+    low; probes drawn inside the window read what an unwindowed model does.
+    The model rotates trilinearly, so it brings no window of its own."""
+    model, images, truth = _problem("ctf", rotate_mode="real")
+    r = torch.arange(N, dtype=torch.float32) - N // 2
+    radius = torch.sqrt(
+        r[:, None, None] ** 2 + r[None, :, None] ** 2 + r[None, None] ** 2
     )
-    result = solver.solve(_start(truth), n_iter=12)
+    window = (radius <= N / 2 - 1).float()
+    ssnr = np.ones(N // 2 + 1)
+
+    def windowed(solver: ConvergedSolver) -> ConvergedSolver:
+        predict = solver._predict
+        solver._predict = lambda idx, V: predict(idx, V * window)  # type: ignore[method-assign]
+        return solver
+
+    V = _start(truth)
+    kw = {"n_bands": 2, "n_probes": 2, "n_probe_particles": 24, "low_shells": 1}
+    plain, _ = ConvergedSolver(
+        model, images, ssnr, probe_support=window
+    ).measure_curvature(V, **kw)
+    inside, _ = windowed(
+        ConvergedSolver(model, images, ssnr, probe_support=window)
+    ).measure_curvature(V, **kw)
+    box, _ = windowed(
+        ConvergedSolver(model, images, ssnr, probe_support=torch.ones(N, N, N))
+    ).measure_curvature(V, **kw)
+    np.testing.assert_allclose(inside, plain, rtol=1e-3)
+    assert box.sum() < 0.8 * plain.sum()
+    default = ConvergedSolver(model, images, ssnr)
+    assert torch.equal(default.probe_support.cpu(), spherical_mask(N))
+    with pytest.raises(ValueError, match="probe_support"):
+        ConvergedSolver(model, images, ssnr, probe_support=torch.ones(N, N, N - 1))
+
+
+@pytest.mark.parametrize("rotate_mode", ["exact", "surface"])
+def test_a_windowed_model_is_solved_inside_its_window(rotate_mode: str) -> None:
+    """Under rotate_mode="exact" or "surface" the probes are drawn in the
+    model's window, and the map returned is the windowed one the forward saw."""
+    n = 16
+    model, images, truth = _problem("rytov", n=n, rotate_mode=rotate_mode)
+    window = exact_rotation_support(n)
+    assert torch.equal(model.support, window)
+    ssnr = np.linspace(4.0, 0.05, n // 2 + 1)
+    solver = ConvergedSolver(model, images, ssnr)
+    assert torch.equal(solver.probe_support.cpu(), window)
+    result = solver.solve(_start(truth), n_iter=2)
+    assert float(result.volume[window == 0].abs().max()) == 0.0
     objectives = [e["objective"] for e in result.log]
-    assert all(b <= a * (1 + 1e-6) for a, b in zip(objectives, objectives[1:]))
-    assert result.absorption is not None
-    w = result.absorption.flatten()
-    corr = float(torch.corrcoef(torch.stack([w, absorption.flatten()]))[0, 1])
-    assert corr > 0.8, corr
-
-
-def test_absorption_needs_zero_amplitude_contrast_and_the_surface_path() -> None:
-    """W replaces alpha * V, and only the surface path samples a complex grid."""
-    model, images, _ = _problem("rytov", absorption=0.1 * _blob(N, 1.5))
-    model.propagation = dataclasses.replace(model.propagation, alpha=0.1)
-    with pytest.raises(ValueError, match="alpha"):
-        ConvergedSolver(model, images, np.ones(N // 2 + 1), absorption_resolution=8.0)
-    model, images, _ = _problem("rytov")
-    with pytest.raises(ValueError, match="surface"):
-        ConvergedSolver(model, images, np.ones(N // 2 + 1), absorption_resolution=8.0)
-
-
-def test_support_confines_the_map_and_still_lowers_the_objective() -> None:
-    """With a support, the model sees support * S(U): nothing grows outside
-    it, and the objective still falls every iteration."""
-    model, images, truth = _problem("rytov")
-    support = (_blob(N, 2.5) > 0.05).float()
-    solver = ConvergedSolver(
-        model, images, np.linspace(4.0, 0.05, N // 2 + 1), support=support
-    )
-    result = solver.solve(_start(truth), n_iter=4)
-    assert float(result.volume[support == 0].abs().max()) == 0.0
-    objectives = [e["objective"] for e in result.log]
-    assert all(b <= a * (1 + 1e-6) for a, b in zip(objectives, objectives[1:]))
-
-
-def test_noise_weighting_measures_coloured_noise() -> None:
-    """Images with low-pass (coloured) noise: the measured weighting rises
-    with frequency, as 1 / sigma(k) should, and the weighted solve still
-    lowers its objective every iteration."""
-    model, images, truth = _problem("ctf", noise=0.0)
-    torch.manual_seed(1)
-    white = torch.randn_like(images)
-    k = torch.fft.rfftfreq(N)[None, :] ** 2 + torch.fft.fftfreq(N)[:, None] ** 2
-    coloured = torch.fft.irfft2(torch.fft.rfft2(white) / (1 + 40 * k), s=(N, N))
-    images = images + images.std() * coloured
-    solver = ConvergedSolver(
-        model, images, np.linspace(4.0, 0.05, N // 2 + 1), noise_weighting=True
-    )
-    result = solver.solve(_start(truth), n_iter=4)
-    sigma2 = np.array(result.info["noise_power"])
-    assert sigma2[1] > 3 * sigma2[-1]
-    objectives = [e["objective"] for e in result.log]
-    assert all(b <= a * (1 + 1e-6) for a, b in zip(objectives, objectives[1:]))
+    assert objectives[-1] < objectives[0]
 
 
 def test_a_pass_that_runs_out_of_memory_is_redone_with_smaller_batches() -> None:
@@ -334,21 +320,27 @@ def test_a_pass_that_runs_out_of_memory_is_redone_with_smaller_batches() -> None
     half the batch, and its result does not depend on the batch size."""
     model, images, truth = _problem("ctf")
     solver = ConvergedSolver(model, images, np.ones(N // 2 + 1), batchsize=8)
-    V = solver._project(_start(truth))[None]
+    V = solver._project(_start(truth))
     expected, _ = solver._gradient(V)
     real_pass = solver._gradient_pass
     calls = {"n": 0}
 
-    def flaky(X: torch.Tensor) -> tuple[torch.Tensor, float]:
+    def flaky(
+        X: torch.Tensor, idx: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, float]:
         calls["n"] += 1
         if calls["n"] == 1:
             raise torch.cuda.OutOfMemoryError("CUDA out of memory")
-        return real_pass(X)
+        return real_pass(X, idx)
 
     solver._gradient_pass = flaky  # type: ignore[method-assign]
     grad, _ = solver._gradient(V)
     assert solver.batchsize == 4
-    assert torch.allclose(grad, expected, rtol=1e-4, atol=1e-6)
+    # Batches sum in a different order: float32 rounding, ~1e-7 of the largest
+    # element, which an absolute tolerance has to scale with.
+    assert torch.allclose(
+        grad, expected, rtol=1e-4, atol=1e-6 * float(expected.abs().max())
+    )
 
 
 def test_mask_check_flags_a_mask_that_correlates_the_halves_by_itself() -> None:
@@ -364,3 +356,150 @@ def test_mask_check_flags_a_mask_that_correlates_the_halves_by_itself() -> None:
     assert tight["too_tight"] and tight["shell_gap"] > 2
     loose = mask_check(a, b, spherical_mask(n), voxel_size=1.0)
     assert not loose["too_tight"]
+
+
+def test_nufft_plans_do_not_accumulate_across_iterations() -> None:
+    """Each batch size a pass meets caches its own NUFFT plans (the anisomag
+    warp's are keyed by the batch, or each matrix group in it, padded to a
+    power of two), so line-search subsets that split differently every
+    iteration kept adding plans until cuFINUFFT ran out of device memory. An
+    iteration starts from an empty cache, so the plans held stay bounded."""
+    n_particles = 13
+    model, images, truth = _problem("ctf", n_particles=n_particles)
+    del model.anisomag
+    model.register_buffer(
+        "anisomag",
+        torch.tensor([[1.004, 0.002], [0.002, 0.997]])
+        .expand(n_particles, 2, 2)
+        .clone(),
+    )
+    solver = ConvergedSolver(model, images, np.ones(N // 2 + 1), batchsize=4)
+    solver.measure_curvature = lambda V: (np.ones(4), [1.0] * 5)  # type: ignore[method-assign]
+    # Subsets of 3, 5, 6 and 7 particles: last batches of 3, 1, 2 and 3, which
+    # need plans the full batches of 4 do not.
+    sizes = iter([3, 5, 6, 7])
+    solver._subset = lambda *a: torch.arange(next(sizes))  # type: ignore[method-assign]
+    held: list[int] = []
+    real_gradient = solver._gradient
+
+    def gradient(V: torch.Tensor) -> tuple[torch.Tensor, float]:
+        held.append(len(nufft._PLANS))
+        return real_gradient(V)
+
+    solver._gradient = gradient  # type: ignore[method-assign]
+    solver.solve(_start(truth), 4)
+    assert held == [0, 0, 0, 0]
+
+
+def test_fit_batchsize_extrapolates_the_line_through_two_probes() -> None:
+    """1 GiB at one particle and 1.5 at two: 0.5 GiB fixed plus 0.5 per
+    particle, so 0.85 of 10 GiB free holds (8.5 - 0.5) / 0.5 = 16."""
+    gib = 2.0**30
+    p = fit_batchsize({1: 1.0 * gib, 2: 1.5 * gib}, free=10 * gib, maximum=100)
+    assert p.batchsize == 16
+    assert p.fixed == pytest.approx(0.5 * gib)
+    assert p.per_particle == pytest.approx(0.5 * gib)
+    assert p.predicted_peak(16) <= SAFETY * 10 * gib < p.predicted_peak(17)
+
+
+def test_fit_batchsize_draws_the_line_through_the_two_largest_probes() -> None:
+    """The first particle's step is unrepresentative; with a third probe the
+    line runs through 2 and it: (5 - 1.5) / 14 = 0.25 GiB per particle."""
+    gib = 2.0**30
+    peaks = {1: 1.0 * gib, 2: 1.5 * gib, 16: 5.0 * gib}
+    p = fit_batchsize(peaks, free=10 * gib, maximum=100)
+    assert p.per_particle == pytest.approx(0.25 * gib)
+    assert p.fixed == pytest.approx(1.0 * gib)
+    assert p.batchsize == 30
+
+
+def test_fit_batchsize_clamps_to_one_and_to_the_maximum() -> None:
+    gib = 2.0**30
+    peaks = {1: 1.0 * gib, 2: 1.5 * gib}
+    assert fit_batchsize(peaks, free=1000 * gib, maximum=40).batchsize == 40
+    # Not even one fits: one is still tried, and fails as it would have.
+    assert fit_batchsize(peaks, free=0.5 * gib, maximum=40).batchsize == 1
+    # A single particle needs no slope.
+    assert fit_batchsize({1: 1.0 * gib}, free=10 * gib, maximum=1).batchsize == 1
+
+
+def test_the_cache_may_overfill_only_a_batch_close_to_the_budget() -> None:
+    """A batch whose peak, grown by CACHE_GROWTH, stays within the budget
+    leaves the cache alone; the largest batch that fits does not."""
+    from specter.ghostbuster._memory import CACHE_GROWTH
+
+    gib = 2.0**30
+    p = fit_batchsize({1: 1.0 * gib, 2: 1.5 * gib}, free=10 * gib, maximum=100)
+    assert p.cache_may_overfill(p.batchsize)
+    small = int((SAFETY * p.free / CACHE_GROWTH - p.fixed) // p.per_particle)
+    assert small >= 1
+    assert not p.cache_may_overfill(small)
+    assert p.cache_may_overfill(small + 1)
+
+
+def test_fit_batchsize_does_not_trust_a_slope_at_or_below_zero() -> None:
+    """The second probe reading lower than the first is measurement noise;
+    a line through it would allow any batch."""
+    gib = 2.0**30
+    p = fit_batchsize({1: 1.0 * gib, 2: 0.9 * gib}, free=10 * gib, maximum=10_000)
+    assert p.per_particle > 0
+    assert p.batchsize < 10_000
+    # Two probes that measured nothing: no negative fixed cost to spend.
+    assert fit_batchsize({1: 0.0, 2: 0.0}, free=1.0, maximum=8).batchsize == 1
+
+
+def test_an_integer_batchsize_is_used_as_given() -> None:
+    model, images, truth = _problem("ctf")
+    solver = ConvergedSolver(model, images, np.ones(N // 2 + 1), batchsize=5)
+    result = solver.solve(_start(truth), 1)
+    assert solver.batchsize == 5 and result.info["batchsize"] == 5
+    assert solver.batch_prediction is None
+    for bad in (0, -3, 2.5, "big", True):
+        with pytest.raises(ValueError, match="batchsize"):
+            ConvergedSolver(model, images, np.ones(N // 2 + 1), batchsize=bad)  # type: ignore[arg-type]
+
+
+def test_auto_batchsize_on_the_cpu_is_capped_by_the_particle_count() -> None:
+    model, images, truth = _problem("ctf")
+    solver = ConvergedSolver(model, images, np.ones(N // 2 + 1))
+    solver.solve(_start(truth), 1)
+    assert solver.batchsize == min(_CPU_BATCHSIZE, len(images))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("scattering_model", ["rytov", "firstborn", "multislice"])
+def test_auto_batchsize_fits_a_small_device_and_does_not_change_the_map(
+    scattering_model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a device reporting little free memory, the predicted batch is a
+    fraction of the particles, a three-iteration solve at it stays inside
+    that memory, and the map equals one solved two particles at a time:
+    batching only splits a sum. The free memory is capped in what the
+    predictor reads rather than by filling the device, which would starve
+    the suite's other workers; ``set_per_process_memory_fraction`` would cap
+    PyTorch alone, not cuFINUFFT. Trilinear rotation, the path heavy enough
+    to need a fraction here: on the surface a particle of this box costs the
+    solve under 3 MiB, and the whole half fits."""
+    device = torch.device("cuda")
+    n, n_particles = 96, 48
+    model, images, truth = _problem(
+        scattering_model, n_particles=n_particles, n=n, rotate_mode="real"
+    )
+    model = model.to(device)
+    start = _start(truth).to(device)
+    reference = ConvergedSolver(model, images, np.ones(n // 2 + 1), batchsize=2)
+    expected = reference.solve(start, 3).volume
+
+    budget = 2**30
+    monkeypatch.setattr(_memory, "_free_bytes", lambda device: float(budget))
+    solver = ConvergedSolver(model, images, np.ones(n // 2 + 1))
+    nufft.clear_plan_cache()
+    torch.cuda.empty_cache()
+    with _PeakMemory(device) as meter:
+        result = solver.solve(start, 3)
+    prediction = solver.batch_prediction
+    assert prediction is not None
+    assert 2 <= solver.batchsize < n_particles
+    assert meter.peak <= budget
+    scale = float(expected.abs().max())
+    assert torch.allclose(result.volume, expected, rtol=1e-3, atol=1e-4 * scale)

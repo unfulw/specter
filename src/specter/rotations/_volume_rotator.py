@@ -6,23 +6,31 @@ gradients.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Literal, Sequence
 
-import lightning as L
+from .._device_module import DeviceModule
 import torch
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
-from ..fft import fft3, ifft3
+from ._cubic import cubic_grid_sample
+from ._exact import DEFAULT_EXACT_TOLERANCE, rotate_volume_exact
 from ._volume import (
     _isotropic_half_widths,
     _translation_per_axis,
-    apply_fourier_translation,
-    fourier_origin_displacement,
+    rotate_volume,
+    rotate_volume_fourier,
     rotation_sampling_grid,
-    split_affine_translation,
 )
-from specter.options import GridOrigin, GridSamplePadding, RotateMode
+from specter.options import GridOrigin, GridSamplePadding, Interpolation, RotateMode
+
+
+def _check_mode(mode: str, origin: str) -> None:
+    """Refuse an unknown rotation mode, or ``"exact"`` about any origin but RELION's."""
+    if mode not in ("real", "fourier", "exact"):
+        raise ValueError(f"Unknown mode: {mode}. Must be 'real', 'fourier' or 'exact'.")
+    if mode == "exact" and origin != "relion":
+        raise ValueError("mode='exact' rotates about the RELION origin only")
 
 
 def _normalize_slice_indices(
@@ -107,6 +115,7 @@ def _windowed_grid_sample(
     padding_mode: GridSamplePadding,
     device: torch.device,
     margin: int,
+    interpolation: Interpolation = "linear",
 ) -> torch.Tensor:
     """
     Interpolate `grid` against `V` without moving the whole of `V` to `device`.
@@ -130,11 +139,25 @@ def _windowed_grid_sample(
     grid : torch.Tensor
         Normalized grid_sample-convention coordinates into `V`, shape
         (B, K, ny_roi, nx_roi, 3), on `V`'s device.
+    nz, ny, nx : int
+        `V`'s full extent along Z, Y and X, in voxels; used to convert `grid`
+        to pixel coordinates and to clip the block to the real volume edge.
+    align_corners : bool
+        ``grid_sample``'s ``align_corners`` convention, used both to
+        unnormalise `grid` and for the final ``grid_sample`` call.
+    padding_mode : GridSamplePadding
+        Passed through to ``grid_sample``.
+    device : torch.device
+        Device the block is transferred to and interpolated on.
     margin : int
         Extra padding (px) around the query's exact pixel-space bounding
         box. 2 is generous headroom for bilinear interpolation; validated
         exact (vs. a full-volume-on-GPU reference) to ~1e-4 absolute error
-        (float32 round-off from the extra normalize/renormalize step).
+        (float32 round-off from the extra normalize/renormalize step). It
+        also covers the cubic footprint, which reaches two voxels.
+    interpolation : {"linear", "cubic"}, optional
+        ``"cubic"`` reads `V` as cubic B-spline coefficients. Default
+        ``"linear"``.
 
     Returns
     -------
@@ -179,13 +202,15 @@ def _windowed_grid_sample(
     ).to(device)
 
     V_in = _prepare_volume_for_grid_sample(block, B)
+    if interpolation == "cubic":
+        return cubic_grid_sample(V_in, grid_local, align_corners, padding_mode)[:, 0]
     slices_roi = F.grid_sample(
         V_in, grid_local, align_corners=align_corners, padding_mode=padding_mode
     )
     return slices_roi[:, 0]
 
 
-class VolumeRotator(L.LightningModule):
+class VolumeRotator(DeviceModule):
     """
     3D volume rotator with RELION / PyTorch center conventions.
     """
@@ -199,6 +224,7 @@ class VolumeRotator(L.LightningModule):
         align_corners: bool = False,
         padding_mode: GridSamplePadding = "border",
         mode: RotateMode = "real",
+        tolerance: float = DEFAULT_EXACT_TOLERANCE,
     ):
         """
         Initialize a 3D VolumeRotator with a cached rotation center.
@@ -230,12 +256,20 @@ class VolumeRotator(L.LightningModule):
             Default rotation mode for `forward`. Options:
             - "real": rotate in real space.
             - "fourier": rotate in Fourier space.
+            - "exact": no interpolation; the volume's transform is evaluated
+              at rotated frequencies (:func:`~specter.rotations.rotate_volume_exact`).
+              Whole volumes only, about the RELION origin.
             Default is "real".
+        tolerance : float, optional
+            Requested accuracy of the NUFFTs behind ``mode="exact"``.
+            Default 1e-4.
 
         Raises
         ------
         ValueError
-            If `origin` is not one of ("relion", "center") or `mode` is not one of ("real", "fourier").
+            If `origin` is not one of ("relion", "center"), `mode` is not one
+            of ("real", "fourier", "exact"), or ``mode="exact"`` is asked for
+            about the "center" origin.
 
         Attributes
         ----------
@@ -247,8 +281,7 @@ class VolumeRotator(L.LightningModule):
         # Validate inputs
         if origin not in ("relion", "center"):
             raise ValueError(f"Unknown origin: {origin}. Must be 'relion' or 'center'.")
-        if mode not in ("real", "fourier"):
-            raise ValueError(f"Unknown mode: {mode}. Must be 'real' or 'fourier'.")
+        _check_mode(mode, origin)
 
         self.nz = nz
         self.ny = ny
@@ -257,6 +290,7 @@ class VolumeRotator(L.LightningModule):
         self.align_corners = align_corners
         self.padding_mode = padding_mode
         self.mode = mode  # default rotation mode
+        self.tolerance = tolerance
 
         # -------------------------------
         # Rotation center
@@ -353,17 +387,17 @@ class VolumeRotator(L.LightningModule):
         R: torch.Tensor,
         t: torch.Tensor,
         scale: torch.Tensor,
-        origin: GridOrigin | None = None,
     ) -> torch.Tensor:
         """
         Apply the isotropic rotate-and-translate transform to normalized
         (grid_sample-convention) sampling points.
 
-        Recenters on `self.center` (RELION convention only), rescales to
-        isotropic pixel-like units, rotates by R, undoes the rescale/recenter,
-        then translates by t. Shared by `_build_grid` (identity base grid) and
-        `sample_rotated_slices` (ROI query points mapped into this same
-        normalized convention).
+        When ``self.origin`` is "relion", recenters on `self.center_dc`, the
+        RELION centre ``n // 2`` on each axis; then rescales to isotropic
+        pixel-like units, rotates by R, undoes the rescale/recenter, and
+        translates by t. Used by `sample_rotated_slices` on ROI query points
+        mapped into this normalized convention; `_build_grid` evaluates the
+        same chain on an identity grid as one affine matrix.
 
         Parameters
         ----------
@@ -382,7 +416,7 @@ class VolumeRotator(L.LightningModule):
             Rotated normalized sampling coordinates, shape (B, N, 3).
         """
         t = self._translation_per_axis(t)
-        if (origin or self.origin) == "relion":
+        if self.origin == "relion":
             grid = (grid - self.center_dc) * scale
             grid = grid @ R.transpose(1, 2)
             grid = (grid / scale) + self.center_dc
@@ -426,6 +460,12 @@ class VolumeRotator(L.LightningModule):
             domain,
         )
 
+    def _as_grid_volume(self, V: torch.Tensor) -> torch.Tensor:
+        """`V` broadcast to this rotator's ``(nz, ny, nx)``; itself if it is that shape."""
+        if tuple(V.shape) == (self.nz, self.ny, self.nx):
+            return V
+        return V.expand(self.nz, self.ny, self.nx)
+
     # ------------------------------------------------------------------
     # Real-space rotation
     # ------------------------------------------------------------------
@@ -437,82 +477,49 @@ class VolumeRotator(L.LightningModule):
         domain: Literal["real", "fourier"] = "real",
     ) -> torch.Tensor:
         """
-        Rotate a volume in real space.
+        Rotate a volume in real space, by :func:`~specter.rotations.rotate_volume`
+        with this rotator's origin, padding and ``align_corners``.
+
         V: (Z, Y, X)
         theta: (B, 3, 4)
-        origin: overrides self.origin for this call; used by `rotate_fourier`,
-            whose spectrum must always be rotated about the DC term.
-        domain: "fourier" when `V` is one part of an fftshifted spectrum, as
-            `rotate_fourier` passes it; see
+        origin: overrides self.origin for this call.
+        domain: "fourier" when `V` is one part of an fftshifted spectrum; see
             :func:`~specter.rotations.rotation_sampling_grid`.
         Returns: (B, Z, Y, X)
         """
-        B = theta.shape[0]
-
-        def sample(vol: torch.Tensor, theta_b: torch.Tensor) -> torch.Tensor:
-            grid = self._build_grid(theta_b, origin=origin, domain=domain)
-            vin = vol[None, None].expand(theta_b.shape[0], 1, self.nz, self.ny, self.nx)
-            return F.grid_sample(
-                vin,
-                grid,
-                align_corners=self.align_corners,
-                padding_mode=self.padding_mode,
-            )[:, 0]
-
-        if torch.is_grad_enabled() and V.requires_grad:
-            # Training (a reconstruction): the sampling grid is three floats
-            # per voxel per image, 1.6 GB at a 512 box, and grid_sample's
-            # backward needs it, so a batch of three kept 4.8 GB of grids
-            # alive from the forward to the backward. Recomputing each
-            # image's grid in the backward (one broadcast write) and
-            # sampling one image at a time took a reconstruction step's peak
-            # from 16 to 10 GiB for ~5% more time. The values are the same:
-            # grid_sample is per-voxel, so batching changes no arithmetic.
-            return torch.cat(
-                [
-                    checkpoint(sample, V, theta[b : b + 1], use_reentrant=False)
-                    for b in range(B)
-                ],
-                dim=0,
-            )
-        return sample(V, theta)  # (B, Z, Y, X)
+        resolved = origin or self.origin
+        if resolved not in ("relion", "center"):
+            raise ValueError(f"Unknown origin: {resolved}.")
+        return rotate_volume(
+            self._as_grid_volume(V),
+            theta,
+            origin="relion" if resolved == "relion" else "center",
+            padding_mode=self.padding_mode,
+            align_corners=self.align_corners,
+            domain=domain,
+        )
 
     # ------------------------------------------------------------------
     # Fourier-space rotation
     # ------------------------------------------------------------------
     def rotate_fourier(self, V: torch.Tensor, theta: torch.Tensor) -> torch.Tensor:
         """
-        Rotate a volume in Fourier space via real/imag decomposition.
+        Rotate a volume in Fourier space via real/imag decomposition, by
+        :func:`~specter.rotations.rotate_volume_fourier` with this rotator's
+        origin, padding and ``align_corners``.
 
         Any translation carried by `theta` is applied as a phase ramp rather than
         by resampling the spectrum, which would modulate the density instead of
         moving it. `self.origin` is folded into the same ramp: the rotation itself
         is always centred on the spectrum's DC term at ``n // 2``.
         """
-        V_f = fft3(V, shift=True)  # complex, (Z, Y, X)
-
-        theta_rot, displacement = split_affine_translation(theta)
-        # x-normalised, like `rotate_real`'s translation; see there. The phase
-        # ramp reads n / 2 voxels per normalised unit whatever align_corners is.
-        displacement = self._translation_per_axis(displacement, align_corners=False)
-        if self.origin == "center":
-            displacement = displacement + fourier_origin_displacement(
-                theta, self.nz, self.ny, self.nx
-            )
-
-        V_f_rot_real = self.rotate_real(
-            V_f.real, theta_rot, origin="relion", domain="fourier"
+        return rotate_volume_fourier(
+            self._as_grid_volume(V),
+            theta,
+            origin=self.origin,
+            padding_mode=self.padding_mode,
+            align_corners=self.align_corners,
         )
-        V_f_rot_imag = self.rotate_real(
-            V_f.imag, theta_rot, origin="relion", domain="fourier"
-        )
-
-        V_f_rot = apply_fourier_translation(
-            torch.complex(V_f_rot_real, V_f_rot_imag), displacement
-        )
-        V_rot = ifft3(V_f_rot, shift=True)
-
-        return V_rot.real  # (B, Z, Y, X)
 
     # ------------------------------------------------------------------
     # Forward with optional per-call mode override
@@ -522,18 +529,19 @@ class VolumeRotator(L.LightningModule):
     ) -> torch.Tensor:
         """
         Forward pass with optional mode override.
-        mode: "real" or "fourier"; defaults to self.mode
+        mode: "real", "fourier" or "exact"; defaults to self.mode
         """
         if mode is None:
             mode = self.mode
-
-        if mode not in ("real", "fourier"):
-            raise ValueError(f"Unknown mode: {mode}. Must be 'real' or 'fourier'.")
+        _check_mode(mode, self.origin)
 
         if mode == "real":
             return self.rotate_real(V, theta)
-        else:
-            return self.rotate_fourier(V, theta)
+        if mode == "exact":
+            return rotate_volume_exact(
+                V, theta, eps=self.tolerance, align_corners=self.align_corners
+            )
+        return self.rotate_fourier(V, theta)
 
     # ------------------------------------------------------------------
     # Sample a single tilted slice
@@ -548,6 +556,8 @@ class VolumeRotator(L.LightningModule):
         padding_mode: GridSamplePadding | None = None,
         device: str | torch.device | None = None,
         window_margin: int = 2,
+        warp: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+        interpolation: Interpolation = "linear",
     ) -> torch.Tensor:
         """
         Sample multiple Z-slices from a rotated volume, restricted to a ROI in XY.
@@ -592,6 +602,20 @@ class VolumeRotator(L.LightningModule):
             Only used when `device` triggers the windowed path above: extra
             padding (px) around the query's exact pixel-space bounding box,
             for bilinear interpolation's 1px neighbor footprint. Default 2.
+        warp : callable, optional
+            A deformation of `V`, applied where it is sampled: maps the
+            sample points, ``(..., 3)`` as ``(x, y, z)`` in voxels from the
+            rotation centre in `V`'s own frame, to the points of `V` they
+            read and a weight each value read is multiplied by
+            (:func:`~specter.imaging._deformation.specimen_warp`). It moves
+            the points the one interpolation already samples, so it adds
+            none of its own. Default None.
+        interpolation : {"linear", "cubic"}, optional
+            ``"cubic"`` reads `V` as the cubic B-spline coefficients of the
+            volume (:func:`~specter.rotations.cubic_bspline_coefficients_`)
+            and interpolates with the spline, which keeps the fine detail
+            that trilinear interpolation attenuates between voxels. Default
+            ``"linear"``.
 
         Returns
         -------
@@ -635,6 +659,15 @@ class VolumeRotator(L.LightningModule):
             points_norm = points_pix_flat / scale
         grid = self._rotate_normalized_grid(points_norm, R, t, scale)
 
+        weight: torch.Tensor | None = None
+        if warp is not None:
+            # The rotated grid holds V-frame positions; the warp moves them
+            # in voxels from the rotation centre, the frame it is defined in.
+            centre = self.center.to(V.device, dtype) if self.origin == "relion" else 0.0
+            source, weight = warp((grid - centre) * scale)
+            grid = source / scale + centre
+            weight = weight.view(B, K, ny_roi, nx_roi).to(target_device)
+
         grid = grid.view(B, K, ny_roi, nx_roi, 3)
 
         # -------------------------------
@@ -642,19 +675,28 @@ class VolumeRotator(L.LightningModule):
         # -------------------------------
         if target_device == V.device:
             V_in = _prepare_volume_for_grid_sample(V, B)
-            slices_roi = F.grid_sample(
-                V_in, grid, align_corners=self.align_corners, padding_mode=padding_mode
+            if interpolation == "cubic":
+                slices_roi = cubic_grid_sample(
+                    V_in, grid, self.align_corners, padding_mode
+                )[:, 0]
+            else:
+                slices_roi = F.grid_sample(
+                    V_in,
+                    grid,
+                    align_corners=self.align_corners,
+                    padding_mode=padding_mode,
+                )[:, 0]  # (B, K, ny_roi, nx_roi)
+        else:
+            slices_roi = _windowed_grid_sample(
+                V,
+                grid,
+                self.nz,
+                ny,
+                nx,
+                self.align_corners,
+                padding_mode,
+                target_device,
+                window_margin,
+                interpolation,
             )
-            return slices_roi[:, 0]  # (B, K, ny_roi, nx_roi)
-
-        return _windowed_grid_sample(
-            V,
-            grid,
-            self.nz,
-            ny,
-            nx,
-            self.align_corners,
-            padding_mode,
-            target_device,
-            window_margin,
-        )
+        return slices_roi if weight is None else slices_roi * weight

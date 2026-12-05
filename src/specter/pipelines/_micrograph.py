@@ -1,9 +1,8 @@
 """Micrograph generation pipeline: `MicrographConfig` in, .mrcs + .star out.
 
-Moved here from `demo-scripts/generate_micrograph.py` so the logic is a real,
-importable function instead of being trapped inside a script's ``main()`` --
-callable from `specter.cli`, from plain Python, or from a notebook, with
-identical behavior.
+An importable function behind `specter simulate micrograph`, callable from
+`specter.cli`, from plain Python, or from a notebook, with identical
+behavior.
 
 Single-device only (unlike `run_particle_stack`): each micrograph is its own
 specimen draw (`Field.draw`), and a single micrograph is already the unit of
@@ -24,16 +23,13 @@ import specter
 from specter.arrays import compute_nz
 from specter.config import MicrographConfig, parse_scalar_or_range, validate_config
 from specter.ice import IceProfile, resolve_icemaker
-from specter.imaging import CTF, Exposure, Field
+from specter.imaging import CTF, Exposure, Field, Structure
+from specter.imaging._data import sample_uniform
 from specter.imaging._stages import read_dose_weights
-from specter.io import create_micrograph_starfile
-from specter.pdb import PDB
-from specter.potential import PotentialBuilder, molecular_mass_from_atoms
+from specter.io import create_micrograph_starfile, read_orientations, write_mrc
 from specter.devices import resolve_available_device
 from specter.settings import (
-    Camera,
     Crowding,
-    Envelopes,
     Ice,
     Packing,
     Propagation,
@@ -42,6 +38,10 @@ from specter.settings import (
 from specter.progress import console, section, track
 
 from ._common import (
+    _Microscope,
+    _absorption_alpha,
+    _ice_model,
+    _n_frames,
     _crowd_min_distance,
     _mm_to_angstrom,
     _normalize_images,
@@ -49,7 +49,6 @@ from ._common import (
     _seed_or_draw,
     _save_exitwave_pair,
     _tracked_output_dir,
-    _uniform_sample,
 )
 
 
@@ -104,8 +103,8 @@ def run_micrograph(config: MicrographConfig) -> None:
     config : MicrographConfig
         Fully-resolved run configuration, e.g. from
         :func:`specter.config.load_config`, or constructed directly in
-        Python. Defocus, dose, coincidence radius, and potential scale are
-        randomly sampled per micrograph from the ranges given in ``config``.
+        Python. Defocus, dose, and coincidence radius are randomly sampled
+        per micrograph from the ranges given in ``config``.
     """
     validate_config(config)
     device = resolve_available_device(config.device)
@@ -117,60 +116,52 @@ def run_micrograph(config: MicrographConfig) -> None:
 
     # --- Building 3D scattering potential ---
     section("Building 3D scattering potential")
-    # Shtyrov fits scattering factors per bonded species, so derive the bond
-    # topology from the structure -- without atom_species every atom silently
-    # falls back to per-element Peng. The other parameterizations are
-    # per-element and would only pay the extra gemmi pass for nothing.
-    _derive_atom_species = config.scattering_factors == "shtyrov"
-    pdb = PDB(
+    structure = Structure.from_pdb(
         config.pdb_source,
         assembly=config.assembly,
+        scattering_factors=config.scattering_factors,
         pdb_cache_dir=config.pdb_cache_dir,
-        compute_atom_species=_derive_atom_species,
         readd_hydrogens=config.readd_hydrogens,
         monomer_library_path=config.monomer_library_path,
     )
+    pdb = structure.pdb
 
     cs_angstrom = _mm_to_angstrom(config.cs)
     # The mean-free-path model replaces the amplitude-contrast ratio as the
     # source of the imaginary potential; keeping both would absorb twice.
-    alpha = 0.0 if config.absorption_model == "inelastic_mfp" else config.alpha
+    alpha = _absorption_alpha(config, config.alpha)
 
     # Built on the compute device and moved to the host: the template is
     # one particle box (a few hundred MB at most), the analytic renderer is
     # a loop of small ops per atom, and on the CPU that loop cost 18 s on a
     # 128-core host against under 2 s on the device.
-    pb = PotentialBuilder(
-        config.n_pixels,
+    V = structure.render(
         config.pixel_size,
-        pdb.atomic_numbers,
-        parameterization=config.scattering_factors,
-        atom_species=pdb.atom_species,
-        b_factors=pdb.b_factors if config.use_deposited_bfactors else None,
-    ).to(device)
-    with torch.no_grad():
-        V = pb(pdb.coordinates.to(device)).clone().cpu()
+        config.n_pixels,
+        use_deposited_bfactors=config.use_deposited_bfactors,
+        device=device,
+    ).potential.cpu()
 
     n = config.n_micrographs
 
-    ice_model = None if config.ice_model == "none" else config.ice_model
+    ice_model = _ice_model(config)
     crowd_min_distance = _crowd_min_distance(
         config.crowd_min_distance, pdb.max_diameter
     )
 
     # --- Sampling per-micrograph parameters ---
     section("Sampling defocus, dose, and coincidence radius")
-    defocus_angstrom = _uniform_sample(config.defocus, n)
-    dose = _uniform_sample(config.dose, n)
-    coincidence_radius = _uniform_sample(config.coincidence_radius, n)
+    defocus_angstrom = sample_uniform(config.defocus, n)
+    dose = sample_uniform(config.dose, n)
+    coincidence_radius = sample_uniform(config.coincidence_radius, n)
 
-    n_frames = (
-        config.n_frames if config.n_frames is not None else int(dose.mean().item())
-    )
+    n_frames = _n_frames(config, dose)
     ctf_params = {
         "cs": torch.tensor([cs_angstrom] * n),
         "dfu": defocus_angstrom,
     }
+    if config.phase_shift_rad:
+        ctf_params["phaseshift"] = torch.full((n,), float(config.phase_shift_rad))
 
     # --- Ice ---
     # Built once, upfront, on the target device -- regenerate_specimen() draws
@@ -205,11 +196,16 @@ def run_micrograph(config: MicrographConfig) -> None:
         icemaker = icemaker.to(device)
 
     section("Building the specimen")
+    if config.orientation_distribution_path is not None:
+        console.print(
+            "  Orientations: viewing directions resampled from "
+            f"{config.orientation_distribution_path}, random in-plane angle"
+        )
     field = Field(
         V,
         config.pixel_size,
         config.micrograph_size,
-        molecular_mass=molecular_mass_from_atoms(pdb.atomic_numbers),
+        molecular_mass=structure.molecular_mass,
         ice=ice,
     ).pack(
         bundle_from_config(
@@ -221,6 +217,11 @@ def run_micrograph(config: MicrographConfig) -> None:
             sigma_frac=config.sigma_frac,
             peak_amplitude=config.peak_amplitude,
             baseline=config.baseline,
+            orientations=(
+                None
+                if config.orientation_distribution_path is None
+                else read_orientations(config.orientation_distribution_path)
+            ),
         ),
         packing=bundle_from_config(
             Packing,
@@ -233,16 +234,10 @@ def run_micrograph(config: MicrographConfig) -> None:
     )
     if icemaker is not None:
         field = field.solvate(ice, icemaker=icemaker)
-    # Envelopes.cc is in Angstrom and the config's in mm; cc is read from the config.
-    envelopes = bundle_from_config(Envelopes, config, cc=None)
-    if envelopes.dose_envelope and envelopes.dose_envelope_target == "specimen":
+    microscope = _Microscope.from_config(config, n_frames=n_frames)
+    if microscope.damages_specimen:
         field = field.damage()
-    damage_on_lens = (
-        envelopes.dose_envelope
-        and envelopes.dose_envelope_target == "transfer_function"
-    )
-    camera = bundle_from_config(Camera, config, n_frames=n_frames)
-    weights, weights_max_frequency = read_dose_weights(camera)
+    weights, weights_max_frequency = read_dose_weights(microscope.camera)
     exposure = Exposure(
         dose,
         n_frames=n_frames,
@@ -252,88 +247,73 @@ def run_micrograph(config: MicrographConfig) -> None:
     propagation = asdict(bundle_from_config(Propagation, config, alpha=alpha))
     ctf = CTF(ctf_params)
 
-    # --- Generating images ---
-    # A fresh specimen (ice/crowding) for every micrograph, each drawn from
-    # its own seed, then the i-th CTF.
-    section(f"Generating {n} micrograph(s) on {device}")
-    images: list[torch.Tensor] = []
-    exitwaves: list[torch.Tensor] | None = [] if config.save_exitwaves else None
-    clean_exitwaves: list[torch.Tensor] | None = (
-        [] if config.save_clean_exitwaves else None
-    )
+    with _tracked_output_dir(config, "micrographs") as output_dir:
+        # --- Generating images ---
+        # A fresh specimen (ice/crowding) for every micrograph, each drawn from
+        # its own seed, then the i-th CTF.
+        section(f"Generating {n} micrograph(s) on {device}")
+        images: list[torch.Tensor] = []
+        exitwaves: list[torch.Tensor] | None = [] if config.save_exitwaves else None
+        clean_exitwaves: list[torch.Tensor] | None = (
+            [] if config.save_clean_exitwaves else None
+        )
 
-    for i in track(range(n), description="Generating micrographs"):
-        one = slice(i, i + 1)
-        with torch.no_grad():
-            sample = field.draw(
-                voltage=config.voltage,
-                exposure=exposure[one],
-                seed=run_seed,
-                index=i,
-                keep_dry=config.save_clean_exitwaves,
-                objective_aperture=config.objective_aperture,
-                device=device,
-                **propagation,
-            )
-            beam = dict(
-                voltage=config.voltage,
-                ids=torch.tensor([i]),
-                exposure=exposure[one],
-                device=device,
-                **propagation,
-            )
-            waves = sample.scatter(**beam)
-            if exitwaves is not None:
-                exitwaves.append(waves.pixels().cpu())
-            if clean_exitwaves is not None:
-                clean_exitwaves.append(sample.clean().scatter(**beam).pixels().cpu())
-            image = (
-                waves.apply_ctf(
+        for i in track(range(n), description="Generating micrographs"):
+            one = slice(i, i + 1)
+            with torch.no_grad():
+                sample = field.draw(
+                    voltage=config.voltage,
+                    exposure=exposure[one],
+                    seed=run_seed,
+                    index=i,
+                    keep_dry=config.save_clean_exitwaves,
+                    objective_aperture=config.objective_aperture,
+                    device=device,
+                    **propagation,
+                )
+                beam = dict(
+                    voltage=config.voltage,
+                    ids=torch.tensor([i]),
+                    exposure=exposure[one],
+                    device=device,
+                    **propagation,
+                )
+                waves = sample.scatter(**beam)
+                if exitwaves is not None:
+                    exitwaves.append(waves.pixels().cpu())
+                if clean_exitwaves is not None:
+                    clean_exitwaves.append(
+                        sample.clean().scatter(**beam).pixels().cpu()
+                    )
+                image = microscope.image(
+                    waves,
                     ctf[one],
-                    bfactor=config.bfactor,
-                    convergence_angle=envelopes.convergence_angle,
-                    dose_envelope=exposure[one] if damage_on_lens else None,
-                )
-                .intensity(
-                    cc=config.cc or None,
-                    energy_spread=envelopes.energy_spread,
-                    deltaV_V=envelopes.deltaV_V,
-                    deltaI_I=envelopes.deltaI_I,
-                    temporal_coherence=envelopes.temporal_coherence,
-                )
-                .detect(
                     exposure[one],
-                    detector=camera.detector_model,
-                    noise=camera.noise_model,
                     coincidence_radius=coincidence_radius[one],
-                    detector_pixel_size=camera.detector_pixel_size,
                     seed=run_seed,
                 )
-            )
-            del sample, waves
-        images.append(image.array.cpu())
+                del sample, waves
+            images.append(image.array.cpu())
 
-    images_t = torch.concat(images, dim=0)
-    exitwaves_t = torch.concat(exitwaves, dim=0) if exitwaves is not None else None
-    clean_exitwaves_t = (
-        torch.concat(clean_exitwaves, dim=0) if clean_exitwaves is not None else None
-    )
+        images_t = torch.concat(images, dim=0)
+        exitwaves_t = torch.concat(exitwaves, dim=0) if exitwaves is not None else None
+        clean_exitwaves_t = (
+            torch.concat(clean_exitwaves, dim=0)
+            if clean_exitwaves is not None
+            else None
+        )
 
-    # --- Post-processing ---
-    section("Post-processing")
-    if config.normalize_micrographs:
-        images_t = _normalize_images(images_t)
+        # --- Post-processing ---
+        section("Post-processing")
+        if config.normalize_micrographs:
+            images_t = _normalize_images(images_t)
 
-    # --- Saving ---
-    section("Saving .mrcs + .star")
-    import mrcfile
+        # --- Saving ---
+        section("Saving .mrcs + .star")
 
-    with _tracked_output_dir(config, "micrographs") as output_dir:
         os.makedirs(output_dir, exist_ok=True)
         mrcs_path = os.path.join(output_dir, config.filename + ".mrcs")
-        with mrcfile.new(mrcs_path, overwrite=True) as mrc:
-            mrc.set_data(images_t.numpy().astype("float32"))
-            mrc.voxel_size = config.pixel_size
+        write_mrc(mrcs_path, images_t, config.pixel_size)
         console.print(f"  [green]✓[/green] {mrcs_path}")
 
         create_micrograph_starfile(

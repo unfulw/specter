@@ -42,11 +42,9 @@ from specter.specimen import (
     CRYOETSIM_PARTICLE_TABLE,
     PEI2016_CROWDING_TABLE,
     FilamentSpec,
+    field_of_view_label,
     MicrotubuleSpec,
     CarbonFilmSpec,
-    DEFAULT_SH_AXES_RANGE_ANGSTROM,
-    DEFAULT_SWEPT_TOTAL_LENGTH_RANGE_ANGSTROM,
-    DEFAULT_SWEPT_TUBE_RADIUS_RANGE_ANGSTROM,
     MembraneGenerator,
     MembraneInstance,
     TomogramSpecimenGenerator,
@@ -63,8 +61,12 @@ from specter.specimen._parallel_render import (
 )
 
 from specter.devices import parse_device, resolve_available_device
+from specter.random_seed import derive_seed
+from specter.specimen.tomogram import SEED_MEMBRANE_INSTANCES
 from specter.progress import console, section
+from specter.tilt import volume_shape_for_tilt
 from ._common import (
+    _draw_seed,
     _print_total_time,
     _deterministic_tracked_path,
     _tracked_output_dir,
@@ -134,6 +136,7 @@ def _write_volume_mrc(
     path: str,
     array: "np.ndarray",
     voxel_size: float,
+    label: str | None = None,
 ) -> None:
     """
     Write a volume to MRC without letting mrcfile reduce it whole.
@@ -158,6 +161,8 @@ def _write_volume_mrc(
         Volume to write, shape ``(Z, Y, X)``, already in its final dtype.
     voxel_size : float
         Isotropic voxel size in Angstrom, written to the header.
+    label : str, optional
+        A text label for the header, at most 80 characters.
     """
     import mrcfile
     import numpy as np
@@ -197,6 +202,8 @@ def _write_volume_mrc(
         mrc.header.dmean = np.float32(mean)
         mrc.header.rms = np.float32(np.sqrt(sq / total))
         mrc.voxel_size = voxel_size
+        if label is not None:
+            mrc.add_label(label)
 
 
 def run_build_tomogram(config: TomogramConfig, n_tomograms: int = 1) -> None:
@@ -221,11 +228,10 @@ def run_build_tomogram(config: TomogramConfig, n_tomograms: int = 1) -> None:
         collide -- pick files in particular are named after the species,
         not ``config.filename`` (see `TomogramSpecimenGenerator.
         export_picks`), so a shared flat output_dir would silently
-        overwrite them across tomograms. If ``config.seed`` is set, each
-        tomogram also gets its own seed (``config.seed``, ``config.seed +
-        1``, ...) so runs are reproducible but distinct; if ``config.seed``
-        is ``None``, each call simply draws from wherever the global RNG
-        state already is, which likewise differs run to run.
+        overwrite them across tomograms. Tomogram ``i`` is seeded with
+        ``derive_seed(config.seed, i)``, so runs are reproducible but
+        distinct; if ``config.seed`` is ``None``, one is drawn from the
+        global stream and printed, and used the same way.
     """
     # n_tomograms is a call argument rather than a config field, so
     # validate_config never sees it.
@@ -249,6 +255,12 @@ def run_build_tomogram(config: TomogramConfig, n_tomograms: int = 1) -> None:
             "-- there is only one carbon film per tomogram, at most one "
             "[[carbon_film]] table is allowed."
         )
+    # Every component of the build takes its own seed, and one left unseeded
+    # draws the same specimen every run; drawing the run's seed here makes
+    # unseeded runs differ and lets any of them be repeated. The global
+    # stream is not reseeded, so a seeded build is the one it always was.
+    if config.seed is None:
+        config = dataclasses.replace(config, seed=_draw_seed())
     with _tracked_output_dir(config, "tomograms") as base_output_dir:
         for i in range(n_tomograms):
             if n_tomograms > 1:
@@ -266,18 +278,63 @@ def run_build_tomogram(config: TomogramConfig, n_tomograms: int = 1) -> None:
                 ),
                 project=None,
                 job_id=None,
-                seed=None if config.seed is None else config.seed + i,
+                seed=None if config.seed is None else derive_seed(config.seed, i),
             )
             _run_single_tomogram(run_config)
 
 
+def tomogram_volume_shape(config: TomogramConfig) -> tuple[int, int, int]:
+    """
+    The shape of the volume a config builds, ``(Z, Y, X)`` voxels.
+
+    `TomogramConfig.target_shape` itself unless `max_tilt_angle` is set, in
+    which case `target_shape` is the field of view and the volume is the
+    wider one a tilt series up to that angle images without reflecting
+    its edges (`specter.tilt.volume_shape_for_tilt`).
+
+    Parameters
+    ----------
+    config : TomogramConfig
+        The build configuration.
+
+    Returns
+    -------
+    tuple of int
+        The volume's shape, ``(Z, Y, X)`` voxels.
+    """
+    nz, ny, nx = (int(s) for s in config.target_shape)
+    if config.max_tilt_angle is None:
+        return nz, ny, nx
+    return volume_shape_for_tilt((nz, ny, nx), config.max_tilt_angle, config.tilt_axis)
+
+
+def _count_scale(config: TomogramConfig) -> float:
+    """Area of the built volume over the area of the field of view."""
+    _, ny, nx = tomogram_volume_shape(config)
+    return (ny * nx) / (int(config.target_shape[1]) * int(config.target_shape[2]))
+
+
+def _scaled_count(n_copies: int, scale: float) -> int:
+    """
+    A count given for the field of view, carried to the whole volume.
+
+    Keeps the number per unit area, so the field of view holds what it
+    would have held in a volume of its own size. A nonzero count stays
+    nonzero.
+    """
+    if scale == 1.0 or n_copies <= 0:
+        return n_copies
+    return max(1, round(n_copies * scale))
+
+
 def _protein_specs_from_dicts(
-    dicts: list[dict], *, default_ratio: float = 1.0
+    dicts: list[dict], *, default_ratio: float = 1.0, count_scale: float = 1.0
 ) -> list[TomogramProteinSpec]:
     """Convert `config.targets`/`config.filler`-style dicts into
     `TomogramProteinSpec`s. A dict with `n_copies` becomes an exact-count
     ("target") spec; one without becomes a ratio-weighted ("filler") spec
-    -- `location` is optional on either (default "cytosol")."""
+    -- `location` is optional on either (default "cytosol"). `count_scale`
+    multiplies every exact count (see `_scaled_count`)."""
     specs = []
     for d in dicts:
         n_copies = d.get("n_copies")
@@ -286,127 +343,32 @@ def _protein_specs_from_dicts(
                 pdb_source=d["pdb_source"],
                 location=d.get("location", "cytosol"),
                 ratio=float(d.get("ratio", default_ratio)),
-                n_copies=int(n_copies) if n_copies is not None else None,
+                n_copies=(
+                    _scaled_count(int(n_copies), count_scale)
+                    if n_copies is not None
+                    else None
+                ),
             )
         )
     return specs
 
 
-# MembraneGenerator's own default size-draw ranges, read rather than retyped:
-# two copies could drift with nothing failing, and only for a membrane whose
-# size the user left entirely unspecified -- the quietest possible way to be
-# wrong. Not the zero-cross-generator-coupling convention the earlier copy
-# cited: that is about generators importing each other, and this module
-# already imports MembraneGenerator to construct it. Used only as the UPPER
-# bound to cap against below; the biology-motivated LOWER bounds are never
-# shrunk.
-
-# Fraction of the tomogram box's own LIMITING axis extent an auto-sized
-# (target_shape=None) [[membrane]] instance's DIAMETER (2x bounding
-# radius) is allowed to reach. "Limiting"
-# = the smallest extent among NON-clippable axes (pack_hard_spheres_3d
-# requires the FULL sphere to fit there -- see config.clip_axes), or, if
-# every axis is clippable (nothing requires a full fit anywhere), the
-# LARGEST extent instead, purely as a "reasonable size" reference rather
-# than a geometric requirement. MembraneGenerator has no way to know the
-# outer tomogram box it'll be composited into unless told -- left
-# uncapped, its own default draw ranges are pure biology-motivated
-# "realistic organelle size" guesses with no upper limit relative to any
-# particular box, so a real box with a thin non-clippable axis (e.g. Z
-# much smaller than X/Y, as any real tomogram-shaped canvas is, if Z isn't
-# also made clippable) can end up drawing an organelle whose bounding
-# sphere literally cannot fit that axis at all -- confirmed directly:
-# swept_spline's default range alone can reach a diameter of ~3300 A, far
-# exceeding a 2000 A Z-extent even before accounting for gap or
-# multiple co-existing instances.
-#
-# 0.75 is close to the true ceiling for a NON-clippable limiting axis, not
-# a conservative default -- diameter can never reach 1.0 (the full axis)
-# regardless of this fraction there: at exactly 1.0 an instance's center
-# would have exactly ONE valid position on that axis (dead center, zero
-# slack), which pack_hard_spheres_3d's random sampling essentially never
-# finds and gap alone would already violate. Multiple co-existing
-# instances need even more slack than one. For the all-clippable fallback
-# (limiting axis = largest, no hard ceiling exists at all), 0.75 is just
-# reused as a reasonable default rather than re-deriving a second number.
-# Raise this only with the non-clippable case's real ceiling in mind, not
-# just "bigger is better".
+# A [[membrane]] entry's organelle is drawn from ranges that describe real
+# organelles, with no relation to the tomogram box it is composited into.
+# Unless the entry sizes it, its diameter is held to this fraction of the
+# box's limiting extent: the smallest axis the specimen may not be clipped
+# on, or the largest axis when every axis is clippable. At 1.0 the centre
+# would have a single valid position on that axis, which random placement
+# does not find, and several instances need more slack than one.
 _MEMBRANE_AUTO_SIZE_BOX_FRACTION = 0.75
 
 
-def _cap_membrane_auto_size_ranges(
-    instance_kwargs: dict,
-    target_shape: tuple[int, int, int] | None,
-    config: TomogramConfig,
-) -> dict:
-    """
-    Return `instance_kwargs` with a size-range override added, IF this
-    entry's own (already-resolved) `target_shape` is None AND every
-    size-controlling key for its `shape_backend` is unset in
-    `instance_kwargs` -- i.e. only when nothing already constrains how
-    big the auto-drawn organelle can get. An entry that sets ANY of those
-    explicitly is trusted as-is and returned unchanged (never second-
-    guessed here).
-
-    Caps the draw so DIAMETER (2x bounding radius) never exceeds
-    `_MEMBRANE_AUTO_SIZE_BOX_FRACTION` of the tomogram box's own LIMITING
-    axis extent (see that constant's own comment for exactly what that
-    means and why), computed from `config.target_shape`/`config.voxel_size`/
-    `config.clip_axes`.
-    """
-    if target_shape is not None:
-        return instance_kwargs
-    shape_backend = instance_kwargs.get("shape_backend", "spherical_harmonics")
-    box_extent_angstrom = tuple(
-        s * config.voxel_size for s in config.target_shape
-    )  # (Z, Y, X)
-    non_clippable_extents_angstrom = [
-        extent
-        for extent, clippable in zip(box_extent_angstrom, config.clip_axes)
-        if not clippable
-    ]
-    limiting_extent_angstrom = (
-        min(non_clippable_extents_angstrom)
-        if non_clippable_extents_angstrom
-        else max(box_extent_angstrom)
-    )
-    max_reach_angstrom = (
-        0.5 * _MEMBRANE_AUTO_SIZE_BOX_FRACTION * limiting_extent_angstrom
-    )
-
-    if shape_backend == "spherical_harmonics":
-        if "sh_axes" in instance_kwargs or "sh_axes_range" in instance_kwargs:
-            return instance_kwargs
-        lo, hi = DEFAULT_SH_AXES_RANGE_ANGSTROM
-        capped_hi = min(hi, max_reach_angstrom)
-        instance_kwargs = dict(instance_kwargs)
-        instance_kwargs["sh_axes_range"] = (min(lo, capped_hi), capped_hi)
-    elif shape_backend == "swept_spline":
-        if any(
-            k in instance_kwargs
-            for k in (
-                "swept_total_length",
-                "swept_total_length_range",
-                "swept_tube_radius",
-                "swept_tube_radius_range",
-            )
-        ):
-            return instance_kwargs
-        total_lo, total_hi = DEFAULT_SWEPT_TOTAL_LENGTH_RANGE_ANGSTROM
-        tube_lo, tube_hi = DEFAULT_SWEPT_TUBE_RADIUS_RANGE_ANGSTROM
-        worst_case_reach_angstrom = 0.5 * total_hi + tube_hi
-        if worst_case_reach_angstrom > max_reach_angstrom:
-            scale = max_reach_angstrom / worst_case_reach_angstrom
-            instance_kwargs = dict(instance_kwargs)
-            instance_kwargs["swept_total_length_range"] = (
-                total_lo * scale,
-                total_hi * scale,
-            )
-            instance_kwargs["swept_tube_radius_range"] = (
-                tube_lo * scale,
-                tube_hi * scale,
-            )
-    return instance_kwargs
+def _membrane_max_radius(config: TomogramConfig) -> float:
+    """Largest bounding radius an auto-sized membrane may take, Å."""
+    extents = [s * config.voxel_size for s in config.target_shape]  # (Z, Y, X)
+    fixed = [e for e, clippable in zip(extents, config.clip_axes) if not clippable]
+    limiting = min(fixed) if fixed else max(extents)
+    return 0.5 * _MEMBRANE_AUTO_SIZE_BOX_FRACTION * limiting
 
 
 def build_tomogram_generator(config: TomogramConfig) -> TomogramSpecimenGenerator:
@@ -435,9 +397,15 @@ def build_tomogram_generator(config: TomogramConfig) -> TomogramSpecimenGenerato
         resolve_available_device(config.device)
     ).primary_and_pool()
 
+    # With max_tilt_angle set the volume is wider than the field of view
+    # the counts were written for; every exact count keeps its number per
+    # unit area. The filler is an occupancy fraction and needs nothing.
+    volume_shape = tomogram_volume_shape(config)
+    count_scale = _count_scale(config)
+
     protein_specs = _protein_specs_from_dicts(
-        config.targets
-    ) + _protein_specs_from_dicts(config.filler)
+        config.targets, count_scale=count_scale
+    ) + _protein_specs_from_dicts(config.filler, count_scale=count_scale)
     if config.filler_from_pei2016:
         # Ratio 1 per species unless abundance weighting is on. The ratios
         # are relative within the cytosol's ratio-mode pool, which also holds
@@ -483,6 +451,14 @@ def build_tomogram_generator(config: TomogramConfig) -> TomogramSpecimenGenerato
     if config.actin:
         filament_specs.append(ACTIN_SPEC)
     microtubule_specs = [MicrotubuleSpec(**d) for d in config.microtubules]
+    filament_specs = [
+        dataclasses.replace(s, n_copies=_scaled_count(s.n_copies, count_scale))
+        for s in filament_specs
+    ]
+    microtubule_specs = [
+        dataclasses.replace(s, n_copies=_scaled_count(s.n_copies, count_scale))
+        for s in microtubule_specs
+    ]
 
     # Pre-render every transmembrane species' template ONCE here, shared
     # across every [[membrane]] entry AND every one of its n_copies
@@ -519,14 +495,14 @@ def build_tomogram_generator(config: TomogramConfig) -> TomogramSpecimenGenerato
         ]
 
     membrane_instances = []
-    for entry in config.membrane:
+    for entry_index, entry in enumerate(config.membrane):
         # dict(entry) copies the OUTER dict before .pop() -- config.membrane[i]
         # itself is never mutated, so this stays safe even when the same
         # TomogramConfig (and its membrane list) is reused, un-deep-copied,
         # across multiple dataclasses.replace(...) calls in a --n_tomograms>1
         # run (see run_build_tomogram).
         instance_kwargs = dict(entry)
-        n_copies = int(instance_kwargs.pop("n_copies", 1))
+        n_copies = _scaled_count(int(instance_kwargs.pop("n_copies", 1)), count_scale)
 
         # None (not config.target_shape) by default -- MembraneGenerator
         # auto-sizes a small working grid from the organelle's own size when
@@ -541,9 +517,10 @@ def build_tomogram_generator(config: TomogramConfig) -> TomogramSpecimenGenerato
         target_shape = (
             tuple(target_shape_zyx_raw) if target_shape_zyx_raw is not None else None
         )
-        instance_kwargs = _cap_membrane_auto_size_ranges(
-            instance_kwargs, target_shape, config
-        )
+        if target_shape is None:
+            # Applies to the sizes this entry leaves at their defaults; a
+            # size the entry gives is used as it is.
+            instance_kwargs.setdefault("max_radius", _membrane_max_radius(config))
 
         # One tomogram, one set of scattering factors: the bilayer is summed
         # into the same volume as the proteins packed around it, so modelling
@@ -553,16 +530,14 @@ def build_tomogram_generator(config: TomogramConfig) -> TomogramSpecimenGenerato
         instance_kwargs.setdefault("parameterization", config.scattering_factors)
 
         for i in range(n_copies):
-            # Restarts from config.seed at i=0 for EVERY entry (not a
-            # running counter across entries) -- editing/adding another
-            # [[membrane]] entry then never perturbs an earlier entry's own
-            # instances' random realizations. The tradeoff (two entries at
-            # the same index CAN start from an identical seed if they also
-            # share shape_backend/kwargs) only matters when seed is set at
-            # all -- the default (seed=None) draws every instance
-            # independently regardless, so this is purely an advanced-user,
-            # reproducibility-mode consideration.
-            instance_seed = None if config.seed is None else config.seed + i
+            # Keyed on (entry, copy) rather than drawn from a running
+            # stream, so editing one [[membrane]] entry never changes another
+            # entry's instances, and no two instances share a seed.
+            instance_seed = (
+                None
+                if config.seed is None
+                else derive_seed(config.seed, SEED_MEMBRANE_INSTANCES, entry_index, i)
+            )
             mgen = MembraneGenerator(
                 target_shape=target_shape,  # type: ignore[arg-type]
                 voxel_size=config.voxel_size,
@@ -584,14 +559,15 @@ def build_tomogram_generator(config: TomogramConfig) -> TomogramSpecimenGenerato
     bead_specs = [
         TomogramBeadSpec(
             radius=d["radius"],
-            count=int(d.get("n_copies", 1)),
+            count=_scaled_count(int(d.get("n_copies", 1)), count_scale),
         )
         for d in config.beads
     ]
 
     gen = TomogramSpecimenGenerator(
         membrane_instances=membrane_instances,
-        target_shape=tuple(config.target_shape),  # type: ignore[arg-type]
+        target_shape=volume_shape,
+        field_of_view=(int(config.target_shape[1]), int(config.target_shape[2])),
         voxel_size=config.voxel_size,
         protein_specs=protein_specs,
         filament_specs=filament_specs,
@@ -666,13 +642,20 @@ def _run_single_tomogram(config: TomogramConfig) -> None:
     # just to confirm they're building the size they meant to. Doubles as
     # a sanity check: if this looks wrong, no need to wait out the rest
     # of the run to find out.
-    target_shape = tuple(config.target_shape)
+    target_shape = tomogram_volume_shape(config)
     size_angstrom = tuple(s * config.voxel_size for s in target_shape)
     console.print(
         f"[bold]Volume:[/bold] {target_shape} voxels (Z, Y, X) @ "
         f"{config.voxel_size:.2f} A/voxel = {size_angstrom[0]:.0f} x "
         f"{size_angstrom[1]:.0f} x {size_angstrom[2]:.0f} A"
     )
+    if config.max_tilt_angle is not None:
+        console.print(
+            f"[bold]Field of view:[/bold] {tuple(config.target_shape)} voxels, "
+            f"centred; the volume is wider for tilts up to "
+            f"{config.max_tilt_angle:g} degrees about {config.tilt_axis}, and "
+            f"every n_copies is scaled by {_count_scale(config):.2f}"
+        )
 
     gen = build_tomogram_generator(config)
     gen.retain_membrane_fields = False
@@ -731,6 +714,13 @@ def _run_single_tomogram(config: TomogramConfig) -> None:
         mrc_path,
         volume.cpu().numpy().astype("float32", copy=False),
         config.voxel_size,
+        # What `specter simulate tiltseries` sizes its images from, so the
+        # wider volume is imaged at the field of view it was built for.
+        label=(
+            None
+            if config.max_tilt_angle is None
+            else field_of_view_label(gen.field_of_view)
+        ),
     )
     console.print(f"  [green]✓[/green] {mrc_path}")
 

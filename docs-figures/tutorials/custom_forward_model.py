@@ -106,7 +106,7 @@ transcript.start("detect")
 from specter.aberrations import FocalSpread
 from specter.constants import energy_to_wavelength
 from specter.detectors import detector_mtf, dqe0_for_detector
-from specter.microscope import Detector
+from specter.detectors import Detector
 
 focal = FocalSpread.from_instrument(
     2.7e7,  # Cc, Angstrom
@@ -200,7 +200,7 @@ for cut_on in (1 / 30, 1 / 100):
 # The built-in term shifts every scattered beam: a plate with no hole.
 built_in = {
     k: v.to("cuda")
-    for k, v in CTF.from_values(defocus=0.0, phase_shift=90.0).params.items()
+    for k, v in CTF.from_values(defocus=0.0, phase_shift_rad=math.pi / 2).params.items()
 }
 for name in ("dfu", "dfv"):
     built_in[name] = built_in[name] - shift
